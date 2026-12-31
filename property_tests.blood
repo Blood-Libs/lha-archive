@@ -1,0 +1,343 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs (`LhaEntryIter`, `ExtraHeaderIter`,
+/// `parse_pathname_into`, `extract_stored_into`, `extract_stored_slice`, and warm reusable
+/// `LhaDecoder.extract_entry_into`), plus `std.Tape` property tests and zero-trap fuzzing
+/// over arbitrary and mutated LHA/LZH archives and raw `-lh4-`..`-lh7-` bitstreams.
+namespace lha_archive
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_scan_and_extract_stored(archive: [u8]) -> u64 fails { LhaError } {
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let name_buf: [u8; 256] = [0u8; 256]
+    let out_buf: [u8; 256] = [0u8; 256]
+    let acc: u64 = 0xcbf2_9ce4_8422_2325u64
+    let count: u64 = 0u64
+    loop {
+        let .Some(e) = it.next(archive)? else { break }
+        let nlen: u64 = e.parse_pathname_into(archive, mut name_buf)?
+        let k: u64 = 0u64
+        while k < nlen {
+            acc = (acc ^ name_buf[k].to_u64()) * 0x0100_0000_01b3u64
+            k += 1u64
+        }
+        // Walk all extended headers zero-alloc too
+        let ehit: ExtraHeaderIter = e.extra_headers()
+        loop {
+            let .Some(eh) = ehit.next(archive) else { break }
+            acc = (acc ^ eh.id.to_u64() ^ eh.data_len) * 0x0100_0000_01b3u64
+        }
+        if !e.is_directory(archive) {
+            let sl: [u8] = extract_stored_slice(archive, e)?
+            let copied: u64 = extract_stored_into(archive, e, mut out_buf)?
+            if copied != sl.len() {
+                fail .SizeMismatch { expected: sl.len(), actual: copied }
+            }
+            let j: u64 = 0u64
+            while j < copied {
+                acc = (acc ^ out_buf[j].to_u64()) * 0x0100_0000_01b3u64
+                j += 1u64
+            }
+        }
+        count += 1u64
+    }
+    acc ^ count
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_warm_lh5_extract(
+    archive: [u8],
+    mut dec: LhaDecoder,
+    mut scratch: Vec<u8>,
+) -> u64 fails { LhaError } {
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let name_buf: [u8; 256] = [0u8; 256]
+    let acc: u64 = 0u64
+    let lim: LhaLimits = LhaLimits.default()
+    loop {
+        let .Some(e) = it.next(archive)? else { break }
+        let nlen: u64 = e.parse_pathname_into(archive, mut name_buf)?
+        scratch.clear()
+        let wrote: u64 = dec.extract_entry_into(archive, e, lim, mut scratch)?
+        acc = (acc * 131u64) ^ nlen ^ wrote ^ e.file_crc.to_u64()
+        let i: u64 = 0u64
+        while i < wrote {
+            acc = (acc * 31u64) ^ scratch[i].to_u64()
+            i += 1u64
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_entry_iter_and_stored_extraction" {
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh0)
+    w.add_directory("cfg")?
+    w.add_file("cfg/app.toml", std.bytes.of_str("zero_alloc = true\nworkers = 4\n").view_of())?
+    w.set_level(.Level1)
+    w.add_file("data/notes.txt", std.bytes.of_str("Level 1 stored entry zero alloc").view_of())?
+    w.set_level(.Level0)
+    w.add_file("root.txt", std.bytes.of_str("Level 0 stored entry zero alloc").view_of())?
+    let arc: Vec<u8> = w.finish()
+
+    let h: u64 = zero_alloc_scan_and_extract_stored(arc.view_of())?
+    assert h != 0u64
+}
+
+test "budget_zero_alloc_warm_lh5_extraction" {
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh5)
+    let p1: Vec<u8> = Vec.with_capacity_u8(1024u64)
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        p1.push((0x41u64 + (i % 19u64)).to_u8())
+        i += 1u64
+    }
+    w.add_directory("pkg/src")?
+    w.add_file("pkg/src/a.txt", p1.view_of())?
+    w.set_level(.Level1)
+    w.add_file("pkg/src/b.txt", p1.view_of())?
+    w.set_method(.Lh0)
+    w.add_file("pkg/src/c.txt", std.bytes.of_str("stored alongside lh5").view_of())?
+    let arc: Vec<u8> = w.finish()
+
+    // Allocate reusable decoder & output buffer once, then prove 0 heap allocs during full decode
+    let dec: LhaDecoder = LhaDecoder.new()
+    let scratch: Vec<u8> = Vec.with_capacity_u8(2048u64)
+    let h: u64 = zero_alloc_warm_lh5_extract(arc.view_of(), mut dec, mut scratch)?
+    assert h != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_bytes(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    let mode: u64 = t.pick(4u64)
+    let i: u64 = 0u64
+    if mode == 0u64 {
+        let base: u64 = t.pick(256u64)
+        let stride: u64 = 1u64 + t.pick(24u64)
+        while i < len {
+            out.push(((base + (i % stride) * 7u64) & 0xFFu64).to_u8())
+            i += 1u64
+        }
+    } else if mode == 1u64 {
+        let fill: u8 = t.pick(256u64).to_u8()
+        while i < len {
+            out.push(fill)
+            i += 1u64
+        }
+    } else if mode == 2u64 {
+        // Mix of repeated phrases + random bytes
+        while i < len {
+            if (i % 16u64) < 10u64 {
+                out.push((0x61u64 + (i % 6u64)).to_u8())
+            } else {
+                out.push(t.pick(256u64).to_u8())
+            }
+            i += 1u64
+        }
+    } else {
+        while i < len {
+            out.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn tape_path(mut t: std.Tape, idx: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    if t.pick(2u64) == 0u64 {
+        b.push_str("sub")
+        b.push_u64(t.pick(4u64))
+        b.push_byte(0x2Fu8)
+    }
+    let n: u64 = 2u64 + t.pick(8u64)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte((97u64 + t.pick(26u64)).to_u8())
+        i += 1u64
+    }
+    b.push_byte(95u8)
+    b.push_u64(idx)
+    b.push_str(".bin")
+    b.to_str() ?? "fallback.bin"
+}
+
+test "prop_crc16_split_invariance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let len: u64 = t.pick(200u64)
+        let data: Vec<u8> = tape_bytes(mut t, len)
+        let full: u16 = crc16(data.view_of())
+        let split: u64 = if len == 0u64 { 0u64 } else { t.pick(len + 1u64) }
+        let p1: u16 = crc16(data.view_of()[0u64..split])
+        let p2: u16 = crc16_update(p1, data.view_of()[split..len])
+        assert p2 == full
+    }
+}
+
+test "prop_lh5_encode_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dec: LhaDecoder = LhaDecoder.new()
+    let out: Vec<u8> = Vec.with_capacity_u8(1024u64)
+    for _ in 0u64..12u64 {
+        let len: u64 = t.pick(600u64)
+        let src: Vec<u8> = tape_bytes(mut t, len)
+        let packed: Vec<u8> = encode_lh5(src.view_of())
+        out.clear()
+        let wrote: u64 = dec.decode_lh_into(.Lh5, packed.view_of(), len, mut out)?
+        assert wrote == len
+        assert std.bytes.eq(out.view_of(), src.view_of())
+    }
+}
+
+test "prop_writer_archive_roundtrip_all_levels_and_methods" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dec: LhaDecoder = LhaDecoder.new()
+    let out: Vec<u8> = Vec.with_capacity_u8(1024u64)
+
+    for _ in 0u64..6u64 {
+        let w: LhaWriter = LhaWriter.new(.Level2, .Lh5)
+        let n_entries: u64 = 1u64 + t.pick(5u64)
+        let names: Vec<str> = Vec.new()
+        let bodies: Vec<Vec<u8>> = Vec.new()
+        let is_dirs: Vec<bool> = Vec.new()
+
+        let ei: u64 = 0u64
+        while ei < n_entries {
+            let lvl_pick: u64 = t.pick(3u64)
+            let lvl: HeaderLevel = if lvl_pick == 0u64 {
+                .Level0
+            } else if lvl_pick == 1u64 {
+                .Level1
+            } else {
+                .Level2
+            }
+            w.set_level(lvl)
+            w.set_method(if t.pick(2u64) == 0u64 { .Lh5 } else { .Lh0 })
+            let p: str = tape_path(mut t, ei)
+            if t.pick(5u64) == 0u64 {
+                w.add_directory(p)?
+                let dname: std.bytes.Bytes = std.bytes.Bytes.new()
+                dname.push_str(p)
+                dname.push_byte(0x2Fu8)
+                names.push(dname.to_str() ?? p)
+                bodies.push(Vec.new())
+                is_dirs.push(true)
+            } else {
+                let sz: u64 = t.pick(320u64)
+                let body: Vec<u8> = tape_bytes(mut t, sz)
+                w.add_file(p, body.view_of())?
+                names.push(p)
+                bodies.push(move body)
+                is_dirs.push(false)
+            }
+            ei += 1u64
+        }
+
+        let arc: Vec<u8> = w.finish()
+        let raw: [u8] = arc.view_of()
+        let it: LhaEntryIter = LhaEntryIter.new()
+        let idx: u64 = 0u64
+        loop {
+            let .Some(e) = it.next(raw)? else { break }
+            assert e.parse_pathname(raw) == names[idx]
+            assert e.is_directory(raw) == is_dirs[idx]
+            out.clear()
+            let wrote: u64 = dec.extract_entry_into(raw, e, LhaLimits.default(), mut out)?
+            let expected: [u8] = bodies[idx].view_of()
+            assert wrote == expected.len()
+            assert std.bytes.eq(out.view_of(), expected)
+            idx += 1u64
+        }
+        assert idx == n_entries
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Harness (Arbitrary & Mutated LHA Archives & Bitstreams)
+// ---------------------------------------------------------------------------
+
+test "fuzz_zero_traps_arbitrary_and_mutated_lzh_and_bitstreams" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh5)
+    w.add_directory("fuzz")?
+    w.add_file("fuzz/a.txt", std.bytes.of_str("hello lha fuzz payload 0123456789 hello lha fuzz").view_of())?
+    w.set_level(.Level1)
+    w.add_file("fuzz/b.txt", std.bytes.of_str("level 1 fuzz payload repeated repeated repeated").view_of())?
+    w.set_level(.Level0)
+    w.add_file("c.txt", std.bytes.of_str("level 0 fuzz payload").view_of())?
+    let base: Vec<u8> = w.finish()
+
+    let strict: LhaLimits = LhaLimits {
+        max_unpacked_bytes: 16_384u64,
+        max_entries: 32u64,
+        max_header_bytes: 8_192u64,
+        max_extra_headers: 64u64,
+    }
+    let dec: LhaDecoder = LhaDecoder.new()
+    let out: Vec<u8> = Vec.with_capacity_u8(512u64)
+
+    // 1. Arbitrary random inputs (archives + raw -lh4-/-lh5-/-lh6-/-lh7- bitstreams)
+    for _ in 0u64..16u64 {
+        let len: u64 = t.pick(96u64)
+        let junk: Vec<u8> = tape_bytes(mut t, len)
+        let jv: [u8] = junk.view_of()
+
+        let it: LhaEntryIter = LhaEntryIter.with_limits(strict)
+        let r: Result<Option<LhaEntry>, LhaError> = try it.next(jv)
+        if r is .Ok(.Some(e)) {
+            out.clear()
+            let _ = try dec.extract_entry_into(jv, e, strict, mut out)
+        }
+
+        out.clear()
+        let _ = try dec.decode_lh_into(.Lh4, jv, 128u64, mut out)
+        out.clear()
+        let _ = try dec.decode_lh_into(.Lh5, jv, 128u64, mut out)
+        out.clear()
+        let _ = try dec.decode_lh_into(.Lh6, jv, 128u64, mut out)
+        out.clear()
+        let _ = try dec.decode_lh_into(.Lh7, jv, 128u64, mut out)
+    }
+
+    // 2. Bit-flipped & truncated mutations of valid multi-level archive
+    for _ in 0u64..16u64 {
+        let m: Vec<u8> = Vec.with_capacity_u8(base.len())
+        let i: u64 = 0u64
+        while i < base.len() {
+            m.push(base[i])
+            i += 1u64
+        }
+        let flips: u64 = 1u64 + t.pick(5u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let pos: u64 = t.pick(m.len())
+            m[pos] = m[pos] ^ (1u64 + t.pick(255u64)).to_u8()
+            f += 1u64
+        }
+        if t.pick(3u64) == 0u64 {
+            let nlen: u64 = t.pick(m.len())
+            m.truncate(nlen)
+        }
+        let mv: [u8] = m.view_of()
+        let it: LhaEntryIter = LhaEntryIter.with_limits(strict)
+        loop {
+            let step: Result<Option<LhaEntry>, LhaError> = try it.next(mv)
+            if step is .Ok(.Some(e)) {
+                let _ = e.parse_pathname(mv)
+                let _ = e.parse_comment(mv)
+                out.clear()
+                let _ = try dec.extract_entry_into(mv, e, strict, mut out)
+            } else {
+                break
+            }
+        }
+    }
+}

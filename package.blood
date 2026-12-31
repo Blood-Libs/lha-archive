@@ -1,0 +1,12 @@
+/// Pure Blood LHA / LZH archive container codec (Header Levels 0/1/2/3 + Extended Headers),
+/// pure-Blood `-lh0-`/`-lz4-`/`-pm0-`/`-lhd-`/`-lh4-`/`-lh5-`/`-lh6-`/`-lh7-` decompressor,
+/// `-lh5-` LZSS + canonical Huffman compressor, zero-allocation `LhaEntryIter`, and canonical
+/// `.lzh` writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "lha_archive"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

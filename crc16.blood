@@ -1,0 +1,118 @@
+/// LHA CRC-16-IBM (ARC / reflected polynomial `0xA001`, init `0x0000`, xorout `0x0000`)
+/// with both the canonical 256-entry lookup table and a 2 KiB L1-resident slicing-by-4
+/// accelerator.
+namespace lha_archive
+
+/// Canonical 256-entry CRC-16-IBM (`0xA001` reflected) lookup table.
+pub const CRC16_TABLE: [u16; 256] = build_crc16_table()
+
+/// Precomputed 4x256 slicing-by-4 CRC-16-IBM lookup table (2 KiB, L1-resident).
+priv const CRC16_SLICING4: [u16; 1024] = build_crc16_slicing4()
+
+@overflow(wrap)
+priv fn build_crc16_table() -> [u16; 256] {
+    let tbl: [u16; 256] = [0u16; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: u16 = i.to_u16()
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if (c & 1u16) != 0u16 {
+                c = (c >> 1u16) ^ 0xA001u16
+            } else {
+                c = c >> 1u16
+            }
+            k += 1u64
+        }
+        tbl[i] = c
+        i += 1u64
+    }
+    tbl
+}
+
+@overflow(wrap)
+priv fn build_crc16_slicing4() -> [u16; 1024] {
+    let tbl: [u16; 1024] = [0u16; 1024]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        tbl[i] = CRC16_TABLE[i]
+        i += 1u64
+    }
+    let t: u64 = 1u64
+    while t < 4u64 {
+        let j: u64 = 0u64
+        while j < 256u64 {
+            let v: u16 = tbl[(t - 1u64) * 256u64 + j]
+            tbl[t * 256u64 + j] = (v >> 8u16) ^ tbl[(v & 0xFFu16).to_u64()]
+            j += 1u64
+        }
+        t += 1u64
+    }
+    tbl
+}
+
+/// Continues an LHA CRC-16-IBM digest over `data` using slicing-by-4.
+/// Satisfies `crc16(d) == crc16_update(0u16, d)`.
+@overflow(wrap)
+pub fn crc16_update(init: u16, data: [u8]) -> u16 {
+    let c: u16 = init
+    let n: u64 = data.len()
+    let at: u64 = 0u64
+    while n - at >= 4u64 {
+        let x: u32 = c.to_u32() ^ std.bytes.load_u32_le(data, at)
+        c = CRC16_SLICING4[768u64 + (x & 0xFFu32).to_u64()]
+            ^ CRC16_SLICING4[512u64 + ((x >> 8u32) & 0xFFu32).to_u64()]
+            ^ CRC16_SLICING4[256u64 + ((x >> 16u32) & 0xFFu32).to_u64()]
+            ^ CRC16_SLICING4[(x >> 24u32).to_u64()]
+        at += 4u64
+    }
+    while at < n {
+        let idx: u64 = ((c ^ data[at].to_u16()) & 0xFFu16).to_u64()
+        c = (c >> 8u16) ^ CRC16_TABLE[idx]
+        at += 1u64
+    }
+    c
+}
+
+/// Computes the LHA CRC-16-IBM (`0xA001`) checksum of `data`.
+@inline(always)
+pub fn crc16(data: [u8]) -> u16 {
+    crc16_update(0u16, data)
+}
+
+/// Updates an LHA CRC-16-IBM digest with a single byte.
+@inline(always)
+@overflow(wrap)
+pub fn crc16_update_byte(init: u16, b: u8) -> u16 {
+    let idx: u64 = ((init ^ b.to_u16()) & 0xFFu16).to_u64()
+    (init >> 8u16) ^ CRC16_TABLE[idx]
+}
+
+/// Stateful zero-allocation CRC-16-IBM accumulator.
+@derive(Copy, Eq, Show)
+pub struct Crc16 {
+    pub sum: u16 = 0u16
+}
+
+pub fn Crc16.new() -> Crc16 {
+    Crc16 { sum: 0u16 }
+}
+
+pub fn Crc16.reset(mut c: Crc16) {
+    c.sum = 0u16
+}
+
+@inline(always)
+pub fn Crc16.update(mut c: Crc16, data: [u8]) {
+    c.sum = crc16_update(c.sum, data)
+}
+
+@inline(always)
+pub fn Crc16.update_byte(mut c: Crc16, b: u8) {
+    c.sum = crc16_update_byte(c.sum, b)
+}
+
+@inline(always)
+pub fn Crc16.sum16(c: Crc16) -> u16 {
+    c.sum
+}

@@ -1,0 +1,509 @@
+/// Canonical `.lzh` archive writer supporting Header Levels 0, 1, and 2 with Extended Headers
+/// (`0x00` Header CRC-16, `0x01` Filename, `0x02` Directory, `0x3F` Comment, `0x40` MS-DOS Attrs,
+/// `0x50` Unix Perms, `0x54` Unix Timestamp), `-lh0-`, `-lh5-`, and `-lhd-` directory entries,
+/// and mandatory `0x00` archive terminator — 100% readable by upstream `delharc 0.8.1`.
+namespace lha_archive
+
+/// Header level emitted by `LhaWriter`.
+@derive(Copy, Eq, Show)
+pub enum HeaderLevel {
+    /// Level 0 (legacy base header with wrapping mod-256 sum, no extended headers).
+    Level0,
+    /// Level 1 (base header with wrapping sum + `skip_size` + extended headers + Header CRC-16).
+    Level1,
+    /// Level 2 (modern header with `u16` total size, Unix timestamp, extended headers + Header CRC-16).
+    Level2,
+}
+
+/// File compression method emitted by `LhaWriter`.
+@derive(Copy, Eq, Show)
+pub enum WriteMethod {
+    /// `-lh0-` stored (uncompressed).
+    Lh0,
+    /// `-lh5-` 8 KiB LZSS + canonical Huffman blocks.
+    Lh5,
+}
+
+/// Per-entry metadata options for `LhaWriter.add_file_with_options` / `add_directory_with_options`.
+@derive(Copy, Eq, Show)
+pub struct WriteEntryOptions {
+    /// Header level override (`Option.None` uses writer default).
+    pub level: Option<HeaderLevel> = .None
+    /// Compression method override for files (`Option.None` uses writer default).
+    pub method: Option<WriteMethod> = .None
+    /// Unix modification timestamp in seconds since 1970-01-01 UTC (Level 2 `last_modified` / Level 1 `0x54`).
+    pub unix_timestamp: u32 = 1_700_000_000u32
+    /// Packed MS-DOS date/time for Level 0/1 `last_modified` (default `2024-01-01 00:00:00`).
+    pub dos_datetime: u32 = 0x5821_0000u32
+    /// MS-DOS attribute flags (`MSDOS_ATTR_ARCHIVE` for files, `MSDOS_ATTR_SUBDIR` for directories).
+    pub msdos_attrs: u16 = MSDOS_ATTR_ARCHIVE
+    /// Optional Unix POSIX permissions (`EXT_HEADER_UNIX_PERM 0x50`).
+    pub unix_perm: Option<u16> = .None
+    /// Optional OS identifier override (`Option.None` uses writer default).
+    pub os_type: Option<OsType> = .None
+}
+
+pub fn WriteEntryOptions.default() -> WriteEntryOptions {
+    WriteEntryOptions {}
+}
+
+/// Streaming in-memory `.lzh` archive builder.
+pub struct LhaWriter {
+    priv buf: std.bytes.Bytes
+    priv default_level: HeaderLevel
+    priv default_method: WriteMethod
+    priv default_os: OsType
+}
+
+/// Creates a new `LhaWriter` with default `level` and `method`.
+pub fn LhaWriter.new(level: HeaderLevel, method: WriteMethod) -> LhaWriter {
+    let os: OsType = match level {
+        .Level0 => .Generic,
+        .Level1 | .Level2 => .Unix,
+    }
+    LhaWriter {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        default_level: level,
+        default_method: method,
+        default_os: os,
+    }
+}
+
+/// Changes the default header level for subsequent entries.
+pub fn LhaWriter.set_level(mut w: LhaWriter, level: HeaderLevel) {
+    w.default_level = level
+}
+
+/// Changes the default compression method for subsequent file entries.
+pub fn LhaWriter.set_method(mut w: LhaWriter, method: WriteMethod) {
+    w.default_method = method
+}
+
+/// Changes the default OS identifier byte for subsequent Level 1/2 entries.
+pub fn LhaWriter.set_os_type(mut w: LhaWriter, os: OsType) {
+    w.default_os = os
+}
+
+/// Splits a normalized path into `(dir_bytes_with_0xFF, filename_bytes)` for Level 1/2 extra headers.
+///
+/// Strips leading/trailing/repeated `/` or `\`, skips `.` and `..`.
+/// For directory entries (`is_dir == true`), all components go into `dir` and `filename` is empty.
+priv fn split_path_components(
+    path: str,
+    is_dir: bool,
+) -> (Vec<u8>, Vec<u8>) fails { LhaError } {
+    let raw: Vec<u8> = std.bytes.of_str(path)
+    let sl: [u8] = raw.view_of()
+    let n: u64 = sl.len()
+    let starts: Vec<u64> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (sl[i] == 0x2Fu8 || sl[i] == 0x5Cu8 || sl[i] == 0xFFu8) {
+            i += 1u64
+        }
+        let s: u64 = i
+        while i < n && sl[i] != 0x2Fu8 && sl[i] != 0x5Cu8 && sl[i] != 0xFFu8 {
+            if sl[i] == 0u8 {
+                fail .InvalidWriterInput
+            }
+            i += 1u64
+        }
+        if i > s {
+            let seg: [u8] = sl[s..i]
+            let is_dot: bool = (seg.len() == 1u64 && seg[0u64] == 0x2Eu8)
+                || (seg.len() == 2u64 && seg[0u64] == 0x2Eu8 && seg[1u64] == 0x2Eu8)
+            if !is_dot {
+                starts.push(s)
+                ends.push(i)
+            }
+        }
+    }
+
+    let count: u64 = starts.len()
+    if count == 0u64 {
+        fail .InvalidWriterInput
+    }
+
+    let dir_out: Vec<u8> = Vec.new()
+    let name_out: Vec<u8> = Vec.new()
+    let dir_count: u64 = if is_dir { count } else { count - 1u64 }
+
+    let c: u64 = 0u64
+    while c < dir_count {
+        let s: u64 = starts[c]
+        let e: u64 = ends[c]
+        let j: u64 = s
+        while j < e {
+            dir_out.push(sl[j])
+            j += 1u64
+        }
+        dir_out.push(0xFFu8)
+        c += 1u64
+    }
+
+    if !is_dir {
+        let s: u64 = starts[count - 1u64]
+        let e: u64 = ends[count - 1u64]
+        let j: u64 = s
+        while j < e {
+            name_out.push(sl[j])
+            j += 1u64
+        }
+    }
+
+    (dir_out, name_out)
+}
+
+/// Builds a normalized Level 0 path (`/` separated, trailing `/` for directories).
+priv fn format_level0_path(path: str, is_dir: bool) -> Vec<u8> fails { LhaError } {
+    let parts: (Vec<u8>, Vec<u8>) = split_path_components(path, is_dir)?
+    let dir_v: Vec<u8> = parts.0
+    let name_v: Vec<u8> = parts.1
+    let out: Vec<u8> = Vec.with_capacity_u8(dir_v.len() + name_v.len() + 2u64)
+    let i: u64 = 0u64
+    while i < dir_v.len() {
+        let b: u8 = dir_v[i]
+        out.push(if b == 0xFFu8 { 0x2Fu8 } else { b })
+        i += 1u64
+    }
+    i = 0u64
+    while i < name_v.len() {
+        out.push(name_v[i])
+        i += 1u64
+    }
+    if out.len() == 0u64 || out.len() > 230u64 {
+        fail .InvalidWriterInput
+    }
+    out
+}
+
+/// Builds the chained extended headers buffer for Level 1 or Level 2.
+///
+/// Returns `(first_extra_len, crc_patch_offset_in_extra_buf, extra_buf)`.
+/// `EXT_HEADER_COMMON (0x00)` is always placed first with a 2-byte `[0, 0]` CRC placeholder.
+priv fn build_extra_headers(
+    dir_bytes: [u8],
+    name_bytes: [u8],
+    comment: Option<str>,
+    include_unix_time: bool,
+    unix_timestamp: u32,
+    unix_perm: Option<u16>,
+    include_msdos_attrs: bool,
+    msdos_attrs: u16,
+) -> (u16, u64, std.bytes.Bytes) fails { LhaError } {
+    // Collect (id, payload_bytes) list: always start with Common CRC-16 (0x00, [0, 0])
+    let ids: Vec<u8> = Vec.new()
+    let bodies: Vec<Vec<u8>> = Vec.new()
+
+    // 1. Common header (0x00) with 2-byte zeroed CRC-16 placeholder
+    ids.push(EXT_HEADER_COMMON)
+    let crc_body: Vec<u8> = Vec.filled(2u64, 0u8)
+    bodies.push(move crc_body)
+
+    // 2. Filename (0x01) if non-empty
+    if name_bytes.len() > 0u64 {
+        ids.push(EXT_HEADER_FILENAME)
+        let nb: Vec<u8> = Vec.with_capacity_u8(name_bytes.len())
+        let k: u64 = 0u64
+        while k < name_bytes.len() {
+            nb.push(name_bytes[k])
+            k += 1u64
+        }
+        bodies.push(move nb)
+    }
+
+    // 3. Directory (0x02) if non-empty
+    if dir_bytes.len() > 0u64 {
+        ids.push(EXT_HEADER_PATH)
+        let db: Vec<u8> = Vec.with_capacity_u8(dir_bytes.len())
+        let k: u64 = 0u64
+        while k < dir_bytes.len() {
+            db.push(dir_bytes[k])
+            k += 1u64
+        }
+        bodies.push(move db)
+    }
+
+    // 4. Optional Comment (0x3F)
+    if comment is .Some(cmt) {
+        if !cmt.is_empty() {
+            ids.push(EXT_HEADER_COMMENT)
+            bodies.push(std.bytes.of_str(cmt))
+        }
+    }
+
+    // 5. Optional MS-DOS attributes (0x40)
+    if include_msdos_attrs {
+        ids.push(EXT_HEADER_MSDOS_ATTRS)
+        let ab: Vec<u8> = Vec.with_capacity_u8(2u64)
+        ab.push((msdos_attrs & 0xFFu16).to_u8())
+        ab.push((msdos_attrs >> 8u16).to_u8())
+        bodies.push(move ab)
+    }
+
+    // 6. Optional Unix permissions (0x50)
+    if unix_perm is .Some(perm) {
+        ids.push(EXT_HEADER_UNIX_PERM)
+        let pb: Vec<u8> = Vec.with_capacity_u8(2u64)
+        pb.push((perm & 0xFFu16).to_u8())
+        pb.push((perm >> 8u16).to_u8())
+        bodies.push(move pb)
+    }
+
+    // 7. Optional Unix timestamp (0x54)
+    if include_unix_time {
+        ids.push(EXT_HEADER_UNIX_TIME)
+        let tb: Vec<u8> = Vec.with_capacity_u8(4u64)
+        tb.push((unix_timestamp & 0xFFu32).to_u8())
+        tb.push(((unix_timestamp >> 8u32) & 0xFFu32).to_u8())
+        tb.push(((unix_timestamp >> 16u32) & 0xFFu32).to_u8())
+        tb.push(((unix_timestamp >> 24u32) & 0xFFu32).to_u8())
+        bodies.push(move tb)
+    }
+
+    let count: u64 = ids.len()
+    let extra: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let first_len_u64: u64 = 1u64 + bodies[0u64].len() + 2u64
+    if first_len_u64 > 65_535u64 {
+        fail .InvalidWriterInput
+    }
+    let first_len: u16 = first_len_u64.to_u16()
+
+    // CRC placeholder is right after the first header's 1-byte id (offset 1 in extra)
+    let crc_off: u64 = 1u64
+    let i: u64 = 0u64
+    while i < count {
+        extra.push_byte(ids[i])
+        extra.push_bytes(bodies[i].view_of())
+        let next_len_u64: u64 = if i + 1u64 < count {
+            1u64 + bodies[i + 1u64].len() + 2u64
+        } else {
+            0u64
+        }
+        if next_len_u64 > 65_535u64 {
+            fail .InvalidWriterInput
+        }
+        extra.push_u16_le(next_len_u64.to_u16())
+        i += 1u64
+    }
+
+    (first_len, crc_off, extra)
+}
+
+priv fn LhaWriter.write_entry_raw(
+    mut w: LhaWriter,
+    path: str,
+    is_dir: bool,
+    method_enum: CompressionMethod,
+    payload: [u8],
+    original_size: u64,
+    file_crc: u16,
+    opts: WriteEntryOptions,
+    comment: Option<str>,
+) fails { LhaError } {
+    if original_size > 0xFFFF_FFFFu64 || payload.len() > 0xFFFF_FFFFu64 {
+        fail .InvalidWriterInput
+    }
+    let level: HeaderLevel = opts.level ?? w.default_level
+    let os: OsType = opts.os_type ?? w.default_os
+    let method_bytes: [u8; 5] = method_enum.to_bytes()
+    let msdos_attrs: u16 = if is_dir { MSDOS_ATTR_SUBDIR } else { opts.msdos_attrs }
+
+    match level {
+        .Level0 => {
+            let fn_bytes: Vec<u8> = format_level0_path(path, is_dir)?
+            let header_len: u64 = 22u64 + fn_bytes.len()
+            if header_len > 255u64 {
+                fail .InvalidWriterInput
+            }
+            let hstart: u64 = w.buf.len()
+            w.buf.push_byte(header_len.to_u8())
+            w.buf.push_byte(0u8) // csum placeholder
+            w.buf.push_bytes(method_bytes)
+            w.buf.push_u32_le(payload.len().to_u32())
+            w.buf.push_u32_le(original_size.to_u32())
+            w.buf.push_u32_le(opts.dos_datetime)
+            w.buf.push_byte((msdos_attrs & 0xFFu16).to_u8())
+            w.buf.push_byte(0u8) // level 0
+            w.buf.push_byte(fn_bytes.len().to_u8())
+            w.buf.push_bytes(fn_bytes.view_of())
+            w.buf.push_u16_le(file_crc)
+            let hend: u64 = w.buf.len()
+            let csum: u8 = wrapping_sum_u8(w.buf.view_range(hstart + 2u64, hend))
+            w.buf.set(hstart + 1u64, csum)
+            w.buf.push_bytes(payload)
+        }
+        .Level1 => {
+            let parts: (Vec<u8>, Vec<u8>) = split_path_components(path, is_dir)?
+            let dir_v: Vec<u8> = parts.0
+            let name_v: Vec<u8> = parts.1
+            // Put short filename in base header (like standard Level 1), overflow to 0x01 if long
+            let base_fn_in_base: bool = name_v.len() <= 200u64
+            let base_fn: [u8] = if base_fn_in_base { name_v.view_of() } else { name_v.view_of()[0u64..0u64] }
+            let extra_fn: [u8] = if base_fn_in_base { name_v.view_of()[0u64..0u64] } else { name_v.view_of() }
+
+            let eh_res: (u16, u64, std.bytes.Bytes) = build_extra_headers(
+                dir_v.view_of(),
+                extra_fn,
+                comment,
+                true,
+                opts.unix_timestamp,
+                opts.unix_perm,
+                false,
+                msdos_attrs,
+            )?
+            let first_extra_len: u16 = eh_res.0
+            let crc_off_in_extra: u64 = eh_res.1
+            let extra_buf: std.bytes.Bytes = eh_res.2
+
+            let header_len: u64 = 25u64 + base_fn.len()
+            if header_len > 255u64 {
+                fail .InvalidWriterInput
+            }
+            let skip_size: u64 = payload.len() + extra_buf.len()
+            if skip_size > 0xFFFF_FFFFu64 {
+                fail .InvalidWriterInput
+            }
+
+            let hstart: u64 = w.buf.len()
+            w.buf.push_byte(header_len.to_u8())
+            w.buf.push_byte(0u8) // csum placeholder
+            w.buf.push_bytes(method_bytes)
+            w.buf.push_u32_le(skip_size.to_u32())
+            w.buf.push_u32_le(original_size.to_u32())
+            w.buf.push_u32_le(opts.dos_datetime)
+            w.buf.push_byte((msdos_attrs & 0xFFu16).to_u8())
+            w.buf.push_byte(1u8) // level 1
+            w.buf.push_byte(base_fn.len().to_u8())
+            w.buf.push_bytes(base_fn)
+            w.buf.push_u16_le(file_crc)
+            w.buf.push_byte(os.to_byte())
+            w.buf.push_u16_le(first_extra_len)
+
+            let base_end: u64 = w.buf.len()
+            let csum: u8 = wrapping_sum_u8(w.buf.view_range(hstart + 2u64, base_end))
+            w.buf.set(hstart + 1u64, csum)
+
+            let extra_start_abs: u64 = w.buf.len()
+            w.buf.push_bytes(extra_buf.view_of())
+            let hend: u64 = w.buf.len()
+
+            // Compute & patch Common Header CRC-16 over entire Level 1 header (CRC bytes zeroed)
+            let hcrc: u16 = crc16(w.buf.view_range(hstart, hend))
+            w.buf.put_u16_le(extra_start_abs + crc_off_in_extra, hcrc)
+            w.buf.push_bytes(payload)
+        }
+        .Level2 => {
+            let parts: (Vec<u8>, Vec<u8>) = split_path_components(path, is_dir)?
+            let dir_v: Vec<u8> = parts.0
+            let name_v: Vec<u8> = parts.1
+
+            let eh_res: (u16, u64, std.bytes.Bytes) = build_extra_headers(
+                dir_v.view_of(),
+                name_v.view_of(),
+                comment,
+                false,
+                opts.unix_timestamp,
+                opts.unix_perm,
+                is_dir || msdos_attrs != MSDOS_ATTR_ARCHIVE,
+                msdos_attrs,
+            )?
+            let first_extra_len: u16 = eh_res.0
+            let crc_off_in_extra: u64 = eh_res.1
+            let extra_buf: std.bytes.Bytes = eh_res.2
+
+            let raw_total: u64 = 26u64 + extra_buf.len()
+            // Avoid low byte == 0x00 (would look like archive terminator to naive readers)
+            let need_pad: bool = (raw_total & 0xFFu64) == 0u64
+            let total_len: u64 = if need_pad { raw_total + 1u64 } else { raw_total }
+            if total_len > 65_535u64 {
+                fail .InvalidWriterInput
+            }
+
+            let hstart: u64 = w.buf.len()
+            w.buf.push_u16_le(total_len.to_u16())
+            w.buf.push_bytes(method_bytes)
+            w.buf.push_u32_le(payload.len().to_u32())
+            w.buf.push_u32_le(original_size.to_u32())
+            w.buf.push_u32_le(opts.unix_timestamp)
+            w.buf.push_byte((msdos_attrs & 0xFFu16).to_u8())
+            w.buf.push_byte(2u8) // level 2
+            w.buf.push_u16_le(file_crc)
+            w.buf.push_byte(os.to_byte())
+            w.buf.push_u16_le(first_extra_len)
+
+            let extra_start_abs: u64 = w.buf.len()
+            w.buf.push_bytes(extra_buf.view_of())
+            if need_pad {
+                w.buf.push_byte(0u8)
+            }
+            let hend: u64 = w.buf.len()
+
+            // Compute & patch Common Header CRC-16 over entire Level 2 header (CRC bytes zeroed)
+            let hcrc: u16 = crc16(w.buf.view_range(hstart, hend))
+            w.buf.put_u16_le(extra_start_abs + crc_off_in_extra, hcrc)
+            w.buf.push_bytes(payload)
+        }
+    }
+}
+
+/// Appends a file entry using writer defaults (`level`, `method`, `os_type`).
+pub fn LhaWriter.add_file(
+    mut w: LhaWriter,
+    path: str,
+    data: [u8],
+) fails { LhaError } {
+    w.add_file_with_options(path, data, WriteEntryOptions.default(), .None)?
+}
+
+/// Appends a file entry with explicit metadata options and optional comment.
+pub fn LhaWriter.add_file_with_options(
+    mut w: LhaWriter,
+    path: str,
+    data: [u8],
+    opts: WriteEntryOptions,
+    comment: Option<str>,
+) fails { LhaError } {
+    let file_crc: u16 = crc16(data)
+    let wm: WriteMethod = opts.method ?? w.default_method
+    match wm {
+        .Lh0 => {
+            w.write_entry_raw(path, false, .Lh0, data, data.len(), file_crc, opts, comment)?
+        }
+        .Lh5 => {
+            if data.len() == 0u64 {
+                w.write_entry_raw(path, false, .Lh0, data, 0u64, 0u16, opts, comment)?
+            } else {
+                let packed: Vec<u8> = encode_lh5(data)
+                w.write_entry_raw(path, false, .Lh5, packed.view_of(), data.len(), file_crc, opts, comment)?
+            }
+        }
+    }
+}
+
+/// Appends an empty directory (`-lhd-`) entry using writer defaults.
+pub fn LhaWriter.add_directory(
+    mut w: LhaWriter,
+    path: str,
+) fails { LhaError } {
+    w.add_directory_with_options(path, WriteEntryOptions.default(), .None)?
+}
+
+/// Appends an empty directory (`-lhd-`) entry with explicit metadata options and optional comment.
+pub fn LhaWriter.add_directory_with_options(
+    mut w: LhaWriter,
+    path: str,
+    opts: WriteEntryOptions,
+    comment: Option<str>,
+) fails { LhaError } {
+    let empty: [u8; 0] = []
+    w.write_entry_raw(path, true, .Lhd, empty, 0u64, 0u16, opts, comment)?
+}
+
+/// Appends the mandatory `0x00` archive end marker and returns the complete `.lzh` archive bytes.
+pub fn LhaWriter.finish(move w: LhaWriter) -> Vec<u8> {
+    w.buf.push_byte(0u8)
+    w.buf.into_vec()
+}

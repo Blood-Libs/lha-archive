@@ -1,0 +1,758 @@
+/// Pure-Blood LHA decompression (`-lh0-`, `-lz4-`, `-pm0-`, `-lhd-`, `-lh4-`, `-lh5-`,
+/// `-lh6-`, `-lh7-`) with direct `SpareWriter` output and reusable zero-per-file-alloc
+/// `LhaDecoder`, plus a pure-Blood `-lh5-` LZSS hash-chain + canonical Huffman block encoder.
+namespace lha_archive
+
+priv const NUM_COMMANDS: u64 = 510u64
+priv const NUM_TEMP_CODES: u64 = 19u64
+priv const LH5_WINDOW_SIZE: u64 = 8192u64
+priv const LH5_WINDOW_MASK: u64 = 8191u64
+priv const LH5_HISTORY_BITS: u32 = 14u32
+priv const LH5_OFFSET_BITS: u32 = 4u32
+priv const LH7_HISTORY_BITS: u32 = 17u32
+priv const LH7_OFFSET_BITS: u32 = 5u32
+priv const LH5_MIN_MATCH: u64 = 3u64
+priv const LH5_MAX_MATCH: u64 = 256u64
+priv const LH5_BLOCK_CMDS: u64 = 16_384u64
+priv const LH5_HASH_BITS: u64 = 12u64
+priv const LH5_HASH_SIZE: u64 = 4096u64
+priv const LH5_HASH_MASK: u64 = 4095u64
+priv const LH5_CHAIN_LIMIT: u64 = 32u64
+priv const HASH_NONE: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Stored Extraction (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Verifies the CRC-16 of a stored (`-lh0-`, `-lz4-`, `-pm0-`) entry and returns its
+/// borrowed slice directly from `archive` with zero copies and zero heap allocations.
+pub fn extract_stored_slice(archive: [u8], entry: LhaEntry) -> [u8] fails { LhaError } {
+    if !entry.method.is_stored() {
+        fail .UnsupportedMethod
+    }
+    if entry.compressed_size != entry.original_size {
+        fail .SizeMismatch { expected: entry.original_size, actual: entry.compressed_size }
+    }
+    let payload: [u8] = entry.payload(archive)
+    let actual_crc: u16 = crc16(payload)
+    if actual_crc != entry.file_crc {
+        fail .FileCrcMismatch { expected: entry.file_crc, actual: actual_crc }
+    }
+    payload
+}
+
+/// Copies a stored (`-lh0-`, `-lz4-`, `-pm0-`) entry into caller-provided `out` and
+/// verifies `file_crc` with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn extract_stored_into(
+    archive: [u8],
+    entry: LhaEntry,
+    mut out: [u8],
+) -> u64 fails { LhaError } {
+    if entry.is_directory(archive) {
+        return 0u64
+    }
+    let payload: [u8] = extract_stored_slice(archive, entry)?
+    let n: u64 = payload.len()
+    if out.len() < n {
+        fail .BufferTooSmall { needed: n, provided: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = payload[i]
+        i += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Pure-Blood LHA v2 (`-lh4-`/`-lh5-`/`-lh6-`/`-lh7-`) Decoder
+// ---------------------------------------------------------------------------
+
+/// Reusable LHA decoder holding pre-allocated canonical Huffman LUTs & fallback trees.
+///
+/// Reusing one `LhaDecoder` with a pre-reserved `Vec<u8>` output buffer extracts any number
+/// of `-lh0-`, `-lh4-`, `-lh5-`, `-lh6-`, and `-lh7-` files with **0 heap allocations**.
+pub struct LhaDecoder {
+    priv ct_table: HuffTable
+    priv pt_table: HuffTable
+    priv ot_table: HuffTable
+}
+
+/// Creates a reusable `LhaDecoder` (12-bit primary LUT for `CT`, 8-bit LUTs for `PT`/`OT`).
+pub fn LhaDecoder.new() -> LhaDecoder {
+    LhaDecoder {
+        ct_table: HuffTable.new(12u32, 512u64),
+        pt_table: HuffTable.new(8u32, 32u64),
+        ot_table: HuffTable.new(8u32, 24u64),
+    }
+}
+
+@inline(always)
+priv fn read_code_length(mut br: BitReader, src: [u8]) -> u8 fails { LhaError } {
+    let len: u32 = br.read_bits(src, 3u32)?
+    if len == 7u32 {
+        while br.read_bit(src)? == 1u32 {
+            if len == 255u32 {
+                fail .CodeLengthOverflow
+            }
+            len += 1u32
+        }
+    }
+    len.to_u8()
+}
+
+priv fn read_temp_tree(
+    mut pt_table: HuffTable,
+    mut br: BitReader,
+    src: [u8],
+) fails { LhaError } {
+    let num_codes: u64 = br.read_bits(src, 5u32)?.to_u64()
+    if num_codes == 0u64 {
+        let sym: u16 = br.read_bits(src, 5u32)?.to_u16()
+        pt_table.set_single(sym)
+        return
+    }
+    let lens: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < num_codes {
+        lens[i] = read_code_length(mut br, src)?
+        i += 1u64
+        if i == 3u64 {
+            let skip: u64 = br.read_bits(src, 2u32)?.to_u64()
+            i += skip
+        }
+    }
+    pt_table.build(lens[0u64..num_codes])?
+}
+
+priv fn read_command_tree(
+    pt_table: HuffTable,
+    mut ct_table: HuffTable,
+    mut br: BitReader,
+    src: [u8],
+) fails { LhaError } {
+    let num_codes: u64 = br.read_bits(src, 9u32)?.to_u64()
+    if num_codes == 0u64 {
+        let sym: u16 = br.read_bits(src, 9u32)?.to_u16()
+        if sym.to_u64() >= NUM_COMMANDS {
+            fail .CommandCodeOverflow
+        }
+        ct_table.set_single(sym)
+        return
+    }
+    if num_codes > NUM_COMMANDS {
+        fail .CommandCodeOverflow
+    }
+    let lens: [u8; 510] = [0u8; 510]
+    let i: u64 = 0u64
+    while i < num_codes {
+        let c: u16 = pt_table.decode(mut br, src)?
+        if c == 0u16 {
+            i += 1u64
+        } else if c == 1u16 {
+            let skip: u64 = br.read_bits(src, 4u32)?.to_u64() + 3u64
+            i += skip
+        } else if c == 2u16 {
+            let skip: u64 = br.read_bits(src, 9u32)?.to_u64() + 20u64
+            i += skip
+        } else {
+            let clen: u16 = c - 2u16
+            if clen > 255u16 {
+                fail .CodeLengthOverflow
+            }
+            lens[i] = clen.to_u8()
+            i += 1u64
+        }
+    }
+    ct_table.build(lens[0u64..num_codes])?
+}
+
+priv fn read_offset_tree(
+    mut ot_table: HuffTable,
+    mut br: BitReader,
+    src: [u8],
+    history_bits: u32,
+    offset_bits: u32,
+) fails { LhaError } {
+    let num_codes: u64 = br.read_bits(src, offset_bits)?.to_u64()
+    if num_codes == 0u64 {
+        let sym: u16 = br.read_bits(src, offset_bits)?.to_u16()
+        if sym.to_u32() >= history_bits {
+            fail .OffsetCodeOverflow
+        }
+        ot_table.set_single(sym)
+        return
+    }
+    if num_codes > history_bits.to_u64() {
+        fail .OffsetCodeOverflow
+    }
+    let lens: [u8; 24] = [0u8; 24]
+    let i: u64 = 0u64
+    while i < num_codes {
+        lens[i] = read_code_length(mut br, src)?
+        i += 1u64
+    }
+    ot_table.build(lens[0u64..num_codes])?
+}
+
+@overflow(wrap)
+priv fn LhaDecoder.decode_lh_core(
+    mut dec: LhaDecoder,
+    src: [u8],
+    history_bits: u32,
+    offset_bits: u32,
+    mut w: std.bytes.SpareWriter,
+) fails { LhaError } {
+    let br: BitReader = BitReader.new(src)
+    let rem_cmds: u32 = 0u32
+
+    while w.remaining() > 0u64 {
+        while rem_cmds == 0u32 {
+            let block_sz: u32 = br.read_bits(src, 16u32)?
+            read_temp_tree(mut dec.pt_table, mut br, src)?
+            read_command_tree(dec.pt_table, mut dec.ct_table, mut br, src)?
+            read_offset_tree(mut dec.ot_table, mut br, src, history_bits, offset_bits)?
+            rem_cmds = block_sz
+        }
+
+        while rem_cmds > 0u32 && w.remaining() > 0u64 {
+            rem_cmds -= 1u32
+            let sym: u16 = dec.ct_table.decode(mut br, src)?
+            if sym < 256u16 {
+                w.push(sym.to_u8())
+            } else {
+                let match_len: u64 = (sym - 256u16).to_u64() + 3u64
+                let ocode: u32 = dec.ot_table.decode(mut br, src)?.to_u32()
+                let off: u64 = if ocode <= 1u32 {
+                    ocode.to_u64()
+                } else {
+                    let eb: u32 = ocode - 1u32
+                    let extra: u64 = br.read_bits(src, eb)?.to_u64()
+                    (1u64 << eb.to_u64()) | extra
+                }
+                let dist: u64 = off + 1u64
+                let rem_out: u64 = w.remaining()
+                let copy_len: u64 = if match_len > rem_out { rem_out } else { match_len }
+                let written: u64 = w.written_len()
+                if dist <= written {
+                    w.copy_within(dist, copy_len)
+                } else {
+                    let pre_need: u64 = dist - written
+                    let pad: u64 = if pre_need < copy_len { pre_need } else { copy_len }
+                    w.fill(0x20u8, pad)
+                    if copy_len > pad {
+                        w.copy_within(dist, copy_len - pad)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a raw `-lh4-`, `-lh5-`, `-lh6-`, or `-lh7-` compressed bitstream of
+/// `original_size` bytes into `out` (appending to `out`), restoring `out` on error.
+pub fn LhaDecoder.decode_lh_into(
+    mut dec: LhaDecoder,
+    method: CompressionMethod,
+    src: [u8],
+    original_size: u64,
+    mut out: Vec<u8>,
+) -> u64 fails { LhaError } {
+    let history_bits: u32 = match method {
+        .Lh4 | .Lh5 => LH5_HISTORY_BITS,
+        .Lh6 | .Lh7 => LH7_HISTORY_BITS,
+        _ => fail .UnsupportedMethod,
+    }
+    let offset_bits: u32 = match method {
+        .Lh4 | .Lh5 => LH5_OFFSET_BITS,
+        .Lh6 | .Lh7 => LH7_OFFSET_BITS,
+        _ => fail .UnsupportedMethod,
+    }
+
+    if original_size == 0u64 {
+        return 0u64
+    }
+
+    let start_len: u64 = out.len()
+    let ok: bool = false
+    defer {
+        if !ok {
+            out.truncate(start_len)
+        }
+    }
+
+    let wrote: u64 = out.write_spare_u8(original_size) { mut w =>
+        dec.decode_lh_core(src, history_bits, offset_bits, mut w)?
+    }
+    if wrote != original_size {
+        fail .SizeMismatch { expected: original_size, actual: wrote }
+    }
+    ok = true
+    wrote
+}
+
+/// Extracts `entry` from `archive`, appending uncompressed bytes into `out`, enforcing
+/// `limits.max_unpacked_bytes` and strictly verifying `entry.file_crc`.
+///
+/// For `-lhd-` / directory entries, appends `0` bytes and returns `0`.
+/// On error, `out` is restored to its pre-call length.
+pub fn LhaDecoder.extract_entry_into(
+    mut dec: LhaDecoder,
+    archive: [u8],
+    entry: LhaEntry,
+    limits: LhaLimits,
+    mut out: Vec<u8>,
+) -> u64 fails { LhaError } {
+    if entry.is_directory(archive) {
+        return 0u64
+    }
+    if entry.original_size > limits.max_unpacked_bytes {
+        fail .LimitExceeded {
+            limit: limits.max_unpacked_bytes,
+            actual: entry.original_size,
+        }
+    }
+
+    let start_len: u64 = out.len()
+    let ok: bool = false
+    defer {
+        if !ok {
+            out.truncate(start_len)
+        }
+    }
+
+    let payload: [u8] = entry.payload(archive)
+    if entry.method.is_stored() {
+        if entry.compressed_size != entry.original_size {
+            fail .SizeMismatch { expected: entry.original_size, actual: entry.compressed_size }
+        }
+        let actual_crc: u16 = crc16(payload)
+        if actual_crc != entry.file_crc {
+            fail .FileCrcMismatch { expected: entry.file_crc, actual: actual_crc }
+        }
+        if payload.len() > 0u64 {
+            let _: u64 = out.write_spare_u8(payload.len()) { mut w =>
+                w.push_bytes(payload)
+            }
+        }
+        ok = true
+        return payload.len()
+    }
+
+    let wrote: u64 = dec.decode_lh_into(entry.method, payload, entry.original_size, mut out)?
+    let written_slice: [u8] = out.view_of()[start_len..start_len + wrote]
+    let actual_crc: u16 = crc16(written_slice)
+    if actual_crc != entry.file_crc {
+        fail .FileCrcMismatch { expected: entry.file_crc, actual: actual_crc }
+    }
+    ok = true
+    wrote
+}
+
+// ---------------------------------------------------------------------------
+// Convenience Top-Level Decode & Extract Functions
+// ---------------------------------------------------------------------------
+
+/// Decodes a raw `-lh4-` stream into `out`.
+pub fn decode_lh4_into(src: [u8], original_size: u64, mut out: Vec<u8>) -> u64 fails { LhaError } {
+    let dec: LhaDecoder = LhaDecoder.new()
+    dec.decode_lh_into(.Lh4, src, original_size, mut out)?
+}
+
+/// Decodes a raw `-lh5-` stream into `out`.
+pub fn decode_lh5_into(src: [u8], original_size: u64, mut out: Vec<u8>) -> u64 fails { LhaError } {
+    let dec: LhaDecoder = LhaDecoder.new()
+    dec.decode_lh_into(.Lh5, src, original_size, mut out)?
+}
+
+/// Decodes a raw `-lh6-` stream into `out`.
+pub fn decode_lh6_into(src: [u8], original_size: u64, mut out: Vec<u8>) -> u64 fails { LhaError } {
+    let dec: LhaDecoder = LhaDecoder.new()
+    dec.decode_lh_into(.Lh6, src, original_size, mut out)?
+}
+
+/// Decodes a raw `-lh7-` stream into `out`.
+pub fn decode_lh7_into(src: [u8], original_size: u64, mut out: Vec<u8>) -> u64 fails { LhaError } {
+    let dec: LhaDecoder = LhaDecoder.new()
+    dec.decode_lh_into(.Lh7, src, original_size, mut out)?
+}
+
+/// Decodes a raw `-lh5-` stream into a fresh `Vec<u8>`.
+pub fn decode_lh5(src: [u8], original_size: u64) -> Vec<u8> fails { LhaError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(original_size)
+    let _ = decode_lh5_into(src, original_size, mut out)?
+    out
+}
+
+/// Extracts `entry` from `archive` into `out` using `LhaLimits.default()`.
+pub fn extract_entry_into(
+    archive: [u8],
+    entry: LhaEntry,
+    mut out: Vec<u8>,
+) -> u64 fails { LhaError } {
+    let dec: LhaDecoder = LhaDecoder.new()
+    dec.extract_entry_into(archive, entry, LhaLimits.default(), mut out)?
+}
+
+/// Extracts `entry` from `archive` into a fresh `Vec<u8>` with `LhaLimits.default()`.
+pub fn extract_entry(archive: [u8], entry: LhaEntry) -> Vec<u8> fails { LhaError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(entry.original_size)
+    let _ = extract_entry_into(archive, entry, mut out)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood `-lh5-` Compressor (LZSS Hash-Chain + Canonical Huffman Blocks)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn hash3(data: [u8], pos: u64) -> u64 {
+    let v: u32 = (data[pos].to_u32() << 16u32)
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | data[pos + 2u64].to_u32()
+    ((v * 2654435761u32) >> 20u32).to_u64() & LH5_HASH_MASK
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn offset_to_code(off: u16) -> u8 {
+    if off == 0u16 {
+        return 0u8
+    }
+    if off == 1u16 {
+        return 1u8
+    }
+    let v: u16 = off
+    let bits: u8 = 0u8
+    while v > 0u16 {
+        v = v >> 1u16
+        bits += 1u8
+    }
+    bits
+}
+
+@inline(always)
+priv fn write_code_length(mut bw: BitWriter, mut out: Vec<u8>, len: u8) {
+    if len < 7u8 {
+        bw.write_bits(mut out, len.to_u32(), 3u32)
+    } else {
+        bw.write_bits(mut out, 7u32, 3u32)
+        let extra: u8 = len - 7u8
+        let i: u8 = 0u8
+        while i < extra {
+            bw.write_bits(mut out, 1u32, 1u32)
+            i += 1u8
+        }
+        bw.write_bits(mut out, 0u32, 1u32)
+    }
+}
+
+priv fn flush_lh5_block(
+    cmds: [u16],
+    offs: [u16],
+    ct_freqs: [u32],
+    ot_freqs: [u32],
+    mut bw: BitWriter,
+    mut out: Vec<u8>,
+) {
+    let n_cmds: u64 = cmds.len()
+    if n_cmds == 0u64 {
+        return
+    }
+
+    // 1. Block command count (16 bits)
+    bw.write_bits(mut out, n_cmds.to_u32(), 16u32)
+
+    // 2. Build CT canonical Huffman codes (max 15 bits)
+    let ct_lens: [u8; 510] = [0u8; 510]
+    let ct_codes: [u16; 510] = [0u16; 510]
+    let ct_res: (u64, u16) = build_canonical_codes(ct_freqs, 15u8, mut ct_lens, mut ct_codes)
+    let ct_distinct: u64 = ct_res.0
+    let ct_single: u16 = ct_res.1
+
+    if ct_distinct <= 1u64 {
+        // Emit trivial PT single-symbol (0, 0) + CT single-symbol (0, ct_single)
+        bw.write_bits(mut out, 0u32, 5u32)
+        bw.write_bits(mut out, 0u32, 5u32)
+        bw.write_bits(mut out, 0u32, 9u32)
+        bw.write_bits(mut out, ct_single.to_u32(), 9u32)
+    } else {
+        // Trim trailing zeros in ct_lens
+        let num_ct: u64 = NUM_COMMANDS
+        while num_ct > 0u64 && ct_lens[num_ct - 1u64] == 0u8 {
+            num_ct -= 1u64
+        }
+
+        // Encode ct_lens[0..num_ct] as PT RLE token stream
+        let rle_syms: Vec<u8> = Vec.with_capacity(num_ct)
+        let rle_extra: Vec<u16> = Vec.with_capacity(num_ct)
+        let pt_freqs: [u32; 19] = [0u32; 19]
+
+        let ci: u64 = 0u64
+        while ci < num_ct {
+            let l: u8 = ct_lens[ci]
+            if l == 0u8 {
+                let z: u64 = 0u64
+                while ci + z < num_ct && ct_lens[ci + z] == 0u8 {
+                    z += 1u64
+                }
+                ci += z
+                while z > 0u64 {
+                    if z >= 20u64 {
+                        let chunk: u64 = if z > 531u64 { 531u64 } else { z }
+                        rle_syms.push(2u8)
+                        rle_extra.push((chunk - 20u64).to_u16())
+                        pt_freqs[2u64] = pt_freqs[2u64] + 1u32
+                        z -= chunk
+                    } else if z >= 3u64 {
+                        let chunk: u64 = if z > 18u64 { 18u64 } else { z }
+                        rle_syms.push(1u8)
+                        rle_extra.push((chunk - 3u64).to_u16())
+                        pt_freqs[1u64] = pt_freqs[1u64] + 1u32
+                        z -= chunk
+                    } else {
+                        rle_syms.push(0u8)
+                        rle_extra.push(0u16)
+                        pt_freqs[0u64] = pt_freqs[0u64] + 1u32
+                        z -= 1u64
+                    }
+                }
+            } else {
+                let tok: u8 = l + 2u8
+                rle_syms.push(tok)
+                rle_extra.push(0u16)
+                pt_freqs[tok.to_u64()] = pt_freqs[tok.to_u64()] + 1u32
+                ci += 1u64
+            }
+        }
+
+        // Build PT canonical Huffman codes (max 15 bits)
+        let pt_lens: [u8; 19] = [0u8; 19]
+        let pt_codes: [u16; 19] = [0u16; 19]
+        let pt_res: (u64, u16) = build_canonical_codes(pt_freqs, 15u8, mut pt_lens, mut pt_codes)
+        let pt_distinct: u64 = pt_res.0
+        let pt_single: u16 = pt_res.1
+
+        // Emit PT tree
+        if pt_distinct <= 1u64 {
+            bw.write_bits(mut out, 0u32, 5u32)
+            bw.write_bits(mut out, pt_single.to_u32(), 5u32)
+        } else {
+            let num_pt: u64 = NUM_TEMP_CODES
+            while num_pt > 0u64 && pt_lens[num_pt - 1u64] == 0u8 {
+                num_pt -= 1u64
+            }
+            bw.write_bits(mut out, num_pt.to_u32(), 5u32)
+            let pi: u64 = 0u64
+            while pi < num_pt {
+                write_code_length(mut bw, mut out, pt_lens[pi])
+                pi += 1u64
+                if pi == 3u64 {
+                    // Mandatory 2-bit skip field when num_pt >= 3
+                    bw.write_bits(mut out, 0u32, 2u32)
+                }
+            }
+        }
+
+        // Emit CT tree encoded with PT
+        bw.write_bits(mut out, num_ct.to_u32(), 9u32)
+        let ri: u64 = 0u64
+        let rn: u64 = rle_syms.len()
+        while ri < rn {
+            let sym: u64 = rle_syms[ri].to_u64()
+            if pt_distinct > 1u64 {
+                bw.write_bits(mut out, pt_codes[sym].to_u32(), pt_lens[sym].to_u32())
+            }
+            if sym == 1u64 {
+                bw.write_bits(mut out, rle_extra[ri].to_u32(), 4u32)
+            } else if sym == 2u64 {
+                bw.write_bits(mut out, rle_extra[ri].to_u32(), 9u32)
+            }
+            ri += 1u64
+        }
+    }
+
+    // 3. Build & emit OT tree (14 codes for -lh5-, 4-bit header)
+    let ot_lens: [u8; 14] = [0u8; 14]
+    let ot_codes: [u16; 14] = [0u16; 14]
+    let ot_res: (u64, u16) = build_canonical_codes(ot_freqs, 14u8, mut ot_lens, mut ot_codes)
+    let ot_distinct: u64 = ot_res.0
+    let ot_single: u16 = ot_res.1
+
+    if ot_distinct == 0u64 {
+        bw.write_bits(mut out, 0u32, 4u32)
+        bw.write_bits(mut out, 0u32, 4u32)
+    } else if ot_distinct == 1u64 {
+        bw.write_bits(mut out, 0u32, 4u32)
+        bw.write_bits(mut out, ot_single.to_u32(), 4u32)
+    } else {
+        let num_ot: u64 = 14u64
+        while num_ot > 0u64 && ot_lens[num_ot - 1u64] == 0u8 {
+            num_ot -= 1u64
+        }
+        bw.write_bits(mut out, num_ot.to_u32(), 4u32)
+        let oi: u64 = 0u64
+        while oi < num_ot {
+            write_code_length(mut bw, mut out, ot_lens[oi])
+            oi += 1u64
+        }
+    }
+
+    // 4. Emit compressed command + offset payload
+    let k: u64 = 0u64
+    let off_idx: u64 = 0u64
+    while k < n_cmds {
+        let sym: u64 = cmds[k].to_u64()
+        if ct_distinct > 1u64 {
+            bw.write_bits(mut out, ct_codes[sym].to_u32(), ct_lens[sym].to_u32())
+        }
+        if sym >= 256u64 {
+            let off: u16 = offs[off_idx]
+            off_idx += 1u64
+            let oc: u8 = offset_to_code(off)
+            if ot_distinct > 1u64 {
+                bw.write_bits(mut out, ot_codes[oc.to_u64()].to_u32(), ot_lens[oc.to_u64()].to_u32())
+            }
+            if oc >= 2u8 {
+                let eb: u32 = (oc - 1u8).to_u32()
+                let extra: u32 = off.to_u32() & ((1u32 << eb) - 1u32)
+                bw.write_bits(mut out, extra, eb)
+            }
+        }
+        k += 1u64
+    }
+}
+
+/// Compresses `src` using pure-Blood LHA `-lh5-` (8 KiB LZSS hash-chain + canonical
+/// Huffman block coding), appending compressed bytes into `out`. Returns compressed length.
+@overflow(wrap)
+pub fn encode_lh5_into(src: [u8], mut out: Vec<u8>) -> u64 {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let start_len: u64 = out.len()
+    let head: Vec<u32> = Vec.filled(LH5_HASH_SIZE, HASH_NONE)
+    let prev: Vec<u32> = Vec.filled(LH5_WINDOW_SIZE, HASH_NONE)
+
+    let cmds: Vec<u16> = Vec.with_capacity(LH5_BLOCK_CMDS)
+    let offs: Vec<u16> = Vec.with_capacity(LH5_BLOCK_CMDS)
+    let ct_freqs: [u32; 510] = [0u32; 510]
+    let ot_freqs: [u32; 14] = [0u32; 14]
+    let bw: BitWriter = BitWriter.new()
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let best_len: u64 = 0u64
+        let best_off: u16 = 0u16
+
+        if n - pos >= LH5_MIN_MATCH {
+            let h: u64 = hash3(src, pos)
+            let cand: u32 = head[h]
+            prev[pos & LH5_WINDOW_MASK] = cand
+            head[h] = pos.to_u32()
+
+            let max_len: u64 = if n - pos > LH5_MAX_MATCH { LH5_MAX_MATCH } else { n - pos }
+            let min_pos: u64 = if pos > LH5_WINDOW_SIZE { pos - LH5_WINDOW_SIZE } else { 0u64 }
+            let steps: u64 = 0u64
+            let cur: u32 = cand
+            while cur != HASH_NONE && steps < LH5_CHAIN_LIMIT {
+                let cpos: u64 = cur.to_u64()
+                if cpos < min_pos || cpos >= pos {
+                    break
+                }
+                if src[cpos + best_len] == src[pos + best_len] && src[cpos] == src[pos] {
+                    let mlen: u64 = 0u64
+                    while mlen < max_len && src[cpos + mlen] == src[pos + mlen] {
+                        mlen += 1u64
+                    }
+                    if mlen >= LH5_MIN_MATCH && mlen > best_len {
+                        best_len = mlen
+                        best_off = (pos - cpos - 1u64).to_u16()
+                        if best_len == max_len {
+                            break
+                        }
+                    }
+                }
+                let next_cur: u32 = prev[cpos & LH5_WINDOW_MASK]
+                if next_cur >= cur {
+                    break
+                }
+                cur = next_cur
+                steps += 1u64
+            }
+        }
+
+        if best_len >= LH5_MIN_MATCH {
+            let sym: u16 = (256u64 + best_len - LH5_MIN_MATCH).to_u16()
+            cmds.push(sym)
+            offs.push(best_off)
+            ct_freqs[sym.to_u64()] = ct_freqs[sym.to_u64()] + 1u32
+            let oc: u64 = offset_to_code(best_off).to_u64()
+            ot_freqs[oc] = ot_freqs[oc] + 1u32
+
+            // Insert intermediate positions into hash chain
+            let advance: u64 = 1u64
+            while advance < best_len {
+                let ipos: u64 = pos + advance
+                if n - ipos >= LH5_MIN_MATCH {
+                    let ih: u64 = hash3(src, ipos)
+                    prev[ipos & LH5_WINDOW_MASK] = head[ih]
+                    head[ih] = ipos.to_u32()
+                }
+                advance += 1u64
+            }
+            pos += best_len
+        } else {
+            let lit: u16 = src[pos].to_u16()
+            cmds.push(lit)
+            ct_freqs[lit.to_u64()] = ct_freqs[lit.to_u64()] + 1u32
+            pos += 1u64
+        }
+
+        if cmds.len() >= LH5_BLOCK_CMDS {
+            flush_lh5_block(
+                cmds.view_of(),
+                offs.view_of(),
+                ct_freqs,
+                ot_freqs,
+                mut bw,
+                mut out,
+            )
+            cmds.clear()
+            offs.clear()
+            let z: u64 = 0u64
+            while z < NUM_COMMANDS {
+                ct_freqs[z] = 0u32
+                z += 1u64
+            }
+            z = 0u64
+            while z < 14u64 {
+                ot_freqs[z] = 0u32
+                z += 1u64
+            }
+        }
+    }
+
+    if cmds.len() > 0u64 {
+        flush_lh5_block(
+            cmds.view_of(),
+            offs.view_of(),
+            ct_freqs,
+            ot_freqs,
+            mut bw,
+            mut out,
+        )
+    }
+
+    bw.flush(mut out)
+    out.len() - start_len
+}
+
+/// Compresses `src` using pure-Blood `-lh5-` into a fresh `Vec<u8>`.
+pub fn encode_lh5(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len() / 2u64 + 64u64)
+    let _ = encode_lh5_into(src, mut out)
+    out
+}

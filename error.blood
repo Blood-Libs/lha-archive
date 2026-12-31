@@ -1,0 +1,452 @@
+/// Core error types, anti-zip-bomb limits, compression method & OS identifiers,
+/// MS-DOS / Unix attribute flags, timestamp helpers, and LHA extended header constants.
+namespace lha_archive
+
+// ---------------------------------------------------------------------------
+// Extended Header Type Identifiers (LHA Level 1 / 2 / 3)
+// ---------------------------------------------------------------------------
+
+/// Common header containing the 16-bit Header CRC-16 (zeroed during calculation).
+pub const EXT_HEADER_COMMON: u8 = 0x00u8
+/// Entry file name (without directory components).
+pub const EXT_HEADER_FILENAME: u8 = 0x01u8
+/// Directory path with components separated by `0xFF`.
+pub const EXT_HEADER_PATH: u8 = 0x02u8
+/// Multi-disc archive marker.
+pub const EXT_HEADER_MULTI_DISC: u8 = 0x39u8
+/// Entry comment text.
+pub const EXT_HEADER_COMMENT: u8 = 0x3Fu8
+/// MS-DOS file attributes (`u16` LE).
+pub const EXT_HEADER_MSDOS_ATTRS: u8 = 0x40u8
+/// Windows 64-bit FILETIME timestamps (24 bytes: ctime, mtime, atime).
+pub const EXT_HEADER_WINDOWS_TIME: u8 = 0x41u8
+/// 64-bit compressed & original file sizes (16 bytes: packed u64 LE, unpacked u64 LE).
+pub const EXT_HEADER_FILE_SIZES: u8 = 0x42u8
+/// Unix POSIX permission mode (`u16` LE).
+pub const EXT_HEADER_UNIX_PERM: u8 = 0x50u8
+/// Unix GID & UID (`u16` LE gid followed by `u16` LE uid).
+pub const EXT_HEADER_UNIX_UIDGID: u8 = 0x51u8
+/// Unix group name bytes.
+pub const EXT_HEADER_UNIX_GROUP: u8 = 0x52u8
+/// Unix owner/user name bytes.
+pub const EXT_HEADER_UNIX_OWNER: u8 = 0x53u8
+/// Unix modification timestamp (`u32` LE seconds since 1970-01-01 UTC).
+pub const EXT_HEADER_UNIX_TIME: u8 = 0x54u8
+/// MorphOS / metadata comment header.
+pub const EXT_HEADER_METADATA: u8 = 0x71u8
+/// Mac capsule header.
+pub const EXT_HEADER_MAC_CAPSULE: u8 = 0x7Du8
+/// OS/2 extended attributes header.
+pub const EXT_HEADER_OS2_ATTR1: u8 = 0x7Eu8
+/// Level 3 extended attributes header.
+pub const EXT_HEADER_EXT_ATTRS: u8 = 0x7Fu8
+/// OS-9 extended attributes header.
+pub const EXT_HEADER_OS9: u8 = 0xCCu8
+
+// ---------------------------------------------------------------------------
+// MS-DOS & Unix Attribute Bit Constants
+// ---------------------------------------------------------------------------
+
+pub const MSDOS_ATTR_READ_ONLY: u16 = 0x0001u16
+pub const MSDOS_ATTR_HIDDEN: u16 = 0x0002u16
+pub const MSDOS_ATTR_SYSTEM: u16 = 0x0004u16
+pub const MSDOS_ATTR_VOLUME: u16 = 0x0008u16
+pub const MSDOS_ATTR_SUBDIR: u16 = 0x0010u16
+pub const MSDOS_ATTR_ARCHIVE: u16 = 0x0020u16
+pub const MSDOS_ATTR_SYMLINK: u16 = 0x0040u16
+
+pub const UNIX_PERM_TYPE_MASK: u16 = 0xF000u16
+pub const UNIX_PERM_TYPE_DIR: u16 = 0x4000u16
+pub const UNIX_PERM_TYPE_FILE: u16 = 0x8000u16
+pub const UNIX_PERM_TYPE_LINK: u16 = 0xA000u16
+pub const UNIX_PERM_DEFAULT_FILE: u16 = 0x81A4u16 // 0o100644
+pub const UNIX_PERM_DEFAULT_DIR: u16 = 0x41EDu16 // 0o040755
+
+// ---------------------------------------------------------------------------
+// Default Anti-Zip-Bomb Limits
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 268_435_456u64 // 256 MiB
+pub const DEFAULT_MAX_ENTRIES: u64 = 65_536u64
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 1_048_576u64 // 1 MiB
+pub const DEFAULT_MAX_EXTRA_HEADERS: u64 = 1_024u64
+
+// ---------------------------------------------------------------------------
+// Error Type
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation error enum returned by all `lha_archive` operations.
+@derive(Copy, Eq, Show)
+pub enum LhaError {
+    /// Input buffer ended before the required number of bytes were available.
+    Truncated { needed: u64, available: u64 },
+    /// Header declared an unrecognized LHA level (`> 3`).
+    UnknownHeaderLevel { level: u8 },
+    /// Level 3 header did not start with `[0x04, 0x00]` word size signature.
+    BadLevel3Signature,
+    /// Level 0 or Level 1 header wrapping sum (mod 256) did not match.
+    HeaderChecksumMismatch { expected: u8, actual: u8 },
+    /// Common extended header (`0x00`) CRC-16 did not match the computed header CRC-16.
+    HeaderCrcMismatch { expected: u16, actual: u16 },
+    /// Level 0 or Level 1 base header size field was inconsistent with parsed fields.
+    HeaderSizeMismatch,
+    /// Level 2 or Level 3 total header size field did not match the parsed header span.
+    LongHeaderSizeMismatch,
+    /// Level 1 `skip_size` was smaller than the total byte length of its extended headers.
+    SkipSizeMismatch,
+    /// Extended header length was smaller than the minimum (`3` for L1/2, `5` for L3).
+    InvalidExtendedHeader,
+    /// Multiple `EXT_HEADER_COMMON (0x00)` headers appeared in the same entry header.
+    DuplicateCommonHeader,
+    /// Decompressed file CRC-16-IBM did not match the header's `file_crc`.
+    FileCrcMismatch { expected: u16, actual: u16 },
+    /// Compression method is unrecognized or does not have a decoder implemented.
+    UnsupportedMethod,
+    /// Canonical Huffman code length table is invalid (underflow, overflow, or empty).
+    CorruptHuffmanTree,
+    /// Unary-extended code length in `-lh4-`..`-lh7-` exceeded `u8::MAX`.
+    CodeLengthOverflow,
+    /// Command tree length or single symbol exceeded `510`.
+    CommandCodeOverflow,
+    /// Offset tree length or single symbol exceeded method history bits.
+    OffsetCodeOverflow,
+    /// Compressed bitstream is malformed or truncated mid-block.
+    CorruptCompressedData,
+    /// Produced output byte count did not match `original_size`.
+    SizeMismatch { expected: u64, actual: u64 },
+    /// Archive declared or produced a count or size exceeding `LhaLimits`.
+    LimitExceeded { limit: u64, actual: u64 },
+    /// Checked unsigned integer addition overflowed `u64`.
+    IntegerOverflow,
+    /// Caller-provided output slice was smaller than required.
+    BufferTooSmall { needed: u64, provided: u64 },
+    /// Invalid configuration or entry parameter passed to `LhaWriter`.
+    InvalidWriterInput,
+    /// Requested entry index is out of bounds.
+    EntryOutOfRange { index: u64, count: u64 },
+}
+
+// ---------------------------------------------------------------------------
+// Anti-Zip-Bomb Limits
+// ---------------------------------------------------------------------------
+
+/// Configurable safety limits enforced during archive iteration and extraction.
+@derive(Copy, Eq, Show)
+pub struct LhaLimits {
+    /// Maximum uncompressed byte count allowed for any single extracted entry.
+    pub max_unpacked_bytes: u64 = DEFAULT_MAX_UNPACKED_BYTES
+    /// Maximum number of archive entries yielded by `LhaEntryIter`.
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    /// Maximum total byte length of a single entry header (base + extended headers).
+    pub max_header_bytes: u64 = DEFAULT_MAX_HEADER_BYTES
+    /// Maximum number of chained extended headers per entry.
+    pub max_extra_headers: u64 = DEFAULT_MAX_EXTRA_HEADERS
+}
+
+pub fn LhaLimits.default() -> LhaLimits {
+    LhaLimits {}
+}
+
+// ---------------------------------------------------------------------------
+// Compression Methods
+// ---------------------------------------------------------------------------
+
+/// Known LHA / LZH / LArc / PMarc 5-byte compression method identifiers.
+@derive(Copy, Eq, Show)
+pub enum CompressionMethod {
+    /// `-lh0-` stored (uncompressed).
+    Lh0,
+    /// `-lh1-` LHarc v1 (4 KiB dynamic Huffman — header recognized, decoder unsupported).
+    Lh1,
+    /// `-lh4-` LHarc v2 (4 KiB window, static block Huffman).
+    Lh4,
+    /// `-lh5-` LHarc v2 (8 KiB window, static block Huffman).
+    Lh5,
+    /// `-lh6-` LHarc v2 (32 KiB window, static block Huffman).
+    Lh6,
+    /// `-lh7-` LHarc v2 (64 KiB window, static block Huffman).
+    Lh7,
+    /// `-lhx-` UNLHA32 extended window (header recognized, decoder unsupported).
+    Lhx,
+    /// `-lhd-` directory / symlink metadata entry (zero payload).
+    Lhd,
+    /// `-lz4-` LArc stored (uncompressed).
+    Lz4,
+    /// `-lzs-` LArc 2 KiB LZSS (header recognized, decoder unsupported).
+    Lzs,
+    /// `-lz5-` LArc 4 KiB LZSS (header recognized, decoder unsupported).
+    Lz5,
+    /// `-pm0-` PMarc stored (uncompressed).
+    Pm0,
+    /// `-pm1-` PMarc v1 (header recognized, decoder unsupported).
+    Pm1,
+    /// `-pm2-` PMarc v2 (header recognized, decoder unsupported).
+    Pm2,
+    /// Unrecognized 5-byte method identifier.
+    Unknown,
+}
+
+/// Parses a 5-byte LHA compression method tag (e.g. `b"-lh5-"`).
+pub fn CompressionMethod.from_bytes(b: [u8; 5]) -> CompressionMethod {
+    if b[0u64] != 0x2Du8 || b[4u64] != 0x2Du8 {
+        return .Unknown
+    }
+    let b1: u8 = b[1u64]
+    let b2: u8 = b[2u64]
+    let b3: u8 = b[3u64]
+    if b1 == 0x6Cu8 && b2 == 0x68u8 {
+        // -lh?-
+        if b3 == 0x30u8 { return .Lh0 }
+        if b3 == 0x31u8 { return .Lh1 }
+        if b3 == 0x34u8 { return .Lh4 }
+        if b3 == 0x35u8 { return .Lh5 }
+        if b3 == 0x36u8 { return .Lh6 }
+        if b3 == 0x37u8 { return .Lh7 }
+        if b3 == 0x64u8 { return .Lhd }
+        if b3 == 0x78u8 { return .Lhx }
+        return .Unknown
+    }
+    if b1 == 0x6Cu8 && b2 == 0x7Au8 {
+        // -lz?-
+        if b3 == 0x34u8 { return .Lz4 }
+        if b3 == 0x35u8 { return .Lz5 }
+        if b3 == 0x73u8 { return .Lzs }
+        return .Unknown
+    }
+    if b1 == 0x70u8 && b2 == 0x6Du8 {
+        // -pm?-
+        if b3 == 0x30u8 { return .Pm0 }
+        if b3 == 0x31u8 { return .Pm1 }
+        if b3 == 0x32u8 { return .Pm2 }
+        return .Unknown
+    }
+    .Unknown
+}
+
+/// Returns the canonical 5-byte ASCII identifier for `m` (`b"-???-"` for `.Unknown`).
+pub fn CompressionMethod.to_bytes(m: CompressionMethod) -> [u8; 5] {
+    match m {
+        .Lh0 => [0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8],
+        .Lh1 => [0x2Du8, 0x6Cu8, 0x68u8, 0x31u8, 0x2Du8],
+        .Lh4 => [0x2Du8, 0x6Cu8, 0x68u8, 0x34u8, 0x2Du8],
+        .Lh5 => [0x2Du8, 0x6Cu8, 0x68u8, 0x35u8, 0x2Du8],
+        .Lh6 => [0x2Du8, 0x6Cu8, 0x68u8, 0x36u8, 0x2Du8],
+        .Lh7 => [0x2Du8, 0x6Cu8, 0x68u8, 0x37u8, 0x2Du8],
+        .Lhx => [0x2Du8, 0x6Cu8, 0x68u8, 0x78u8, 0x2Du8],
+        .Lhd => [0x2Du8, 0x6Cu8, 0x68u8, 0x64u8, 0x2Du8],
+        .Lz4 => [0x2Du8, 0x6Cu8, 0x7Au8, 0x34u8, 0x2Du8],
+        .Lzs => [0x2Du8, 0x6Cu8, 0x7Au8, 0x73u8, 0x2Du8],
+        .Lz5 => [0x2Du8, 0x6Cu8, 0x7Au8, 0x35u8, 0x2Du8],
+        .Pm0 => [0x2Du8, 0x70u8, 0x6Du8, 0x30u8, 0x2Du8],
+        .Pm1 => [0x2Du8, 0x70u8, 0x6Du8, 0x31u8, 0x2Du8],
+        .Pm2 => [0x2Du8, 0x70u8, 0x6Du8, 0x32u8, 0x2Du8],
+        .Unknown => [0x2Du8, 0x3Fu8, 0x3Fu8, 0x3Fu8, 0x2Du8],
+    }
+}
+
+/// Returns `true` if `m` is a stored (uncompressed) method (`-lh0-`, `-lz4-`, `-pm0-`).
+pub fn CompressionMethod.is_stored(m: CompressionMethod) -> bool {
+    match m {
+        .Lh0 | .Lz4 | .Pm0 => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `m` is `-lhd-`.
+pub fn CompressionMethod.is_directory(m: CompressionMethod) -> bool {
+    m == .Lhd
+}
+
+/// Returns `true` if `m` compresses data (anything except `-lhd-`, `-lh0-`, `-lz4-`, `-pm0-`).
+pub fn CompressionMethod.is_compressed(m: CompressionMethod) -> bool {
+    match m {
+        .Lhd | .Lh0 | .Lz4 | .Pm0 | .Unknown => false,
+        _ => true,
+    }
+}
+
+/// Returns `true` if `lha_archive` has a pure-Blood decoder for `m`.
+pub fn CompressionMethod.is_decoder_supported(m: CompressionMethod) -> bool {
+    match m {
+        .Lh0 | .Lz4 | .Pm0 | .Lh4 | .Lh5 | .Lh6 | .Lh7 => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operating System Identifiers
+// ---------------------------------------------------------------------------
+
+/// LHA header OS identifier byte.
+@derive(Copy, Eq, Show)
+pub enum OsType {
+    Generic,
+    MsDos,
+    Win95,
+    WinNt,
+    Unix,
+    Os2,
+    MacOs,
+    Amiga,
+    Atari,
+    Java,
+    Cpm,
+    FlexOs,
+    Runser,
+    TownsOs,
+    Os9,
+    Osk,
+    Os386,
+    Human68k,
+    Xosk,
+    Lhark,
+    Unknown { raw: u8 },
+}
+
+/// Parses an LHA `os_type` byte into `OsType`.
+pub fn OsType.from_byte(b: u8) -> OsType {
+    match b {
+        0x00u8 => .Generic,
+        0x4Du8 => .MsDos,    // 'M'
+        0x77u8 => .Win95,    // 'w'
+        0x57u8 => .WinNt,    // 'W'
+        0x55u8 => .Unix,     // 'U'
+        0x32u8 => .Os2,      // '2'
+        0x6Du8 => .MacOs,    // 'm'
+        0x41u8 => .Amiga,    // 'A'
+        0x61u8 => .Atari,    // 'a'
+        0x4Au8 => .Java,     // 'J'
+        0x43u8 => .Cpm,      // 'C'
+        0x46u8 => .FlexOs,   // 'F'
+        0x52u8 => .Runser,   // 'R'
+        0x54u8 => .TownsOs,  // 'T'
+        0x39u8 => .Os9,      // '9'
+        0x4Bu8 => .Osk,      // 'K'
+        0x33u8 => .Os386,    // '3'
+        0x48u8 => .Human68k, // 'H'
+        0x58u8 => .Xosk,     // 'X'
+        0x20u8 => .Lhark,    // ' '
+        _ => .Unknown { raw: b },
+    }
+}
+
+/// Converts `OsType` back to its raw header byte.
+pub fn OsType.to_byte(os: OsType) -> u8 {
+    match os {
+        .Generic => 0x00u8,
+        .MsDos => 0x4Du8,
+        .Win95 => 0x77u8,
+        .WinNt => 0x57u8,
+        .Unix => 0x55u8,
+        .Os2 => 0x32u8,
+        .MacOs => 0x6Du8,
+        .Amiga => 0x41u8,
+        .Atari => 0x61u8,
+        .Java => 0x4Au8,
+        .Cpm => 0x43u8,
+        .FlexOs => 0x46u8,
+        .Runser => 0x52u8,
+        .TownsOs => 0x54u8,
+        .Os9 => 0x39u8,
+        .Osk => 0x4Bu8,
+        .Os386 => 0x33u8,
+        .Human68k => 0x48u8,
+        .Xosk => 0x58u8,
+        .Lhark => 0x20u8,
+        .Unknown { raw } => raw,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp Types & Helpers
+// ---------------------------------------------------------------------------
+
+/// Decoded MS-DOS packed date/time (`YYYY-MM-DD HH:MM:SS`, 2-second precision).
+@derive(Copy, Eq, Show)
+pub struct DosDateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+/// Windows 64-bit FILETIME triple from `EXT_HEADER_WINDOWS_TIME (0x41)`.
+@derive(Copy, Eq, Show)
+pub struct WindowsFiletimes {
+    /// Creation time (100-ns ticks since 1601-01-01 UTC).
+    pub ctime: u64
+    /// Last modification time (100-ns ticks since 1601-01-01 UTC).
+    pub mtime: u64
+    /// Last access time (100-ns ticks since 1601-01-01 UTC).
+    pub atime: u64
+}
+
+/// Decodes a 32-bit MS-DOS packed timestamp (`YYYYYYYM MMMDDDDD hhhhhmmm mmmsssss`).
+pub fn decode_msdos_datetime(ts: u32) -> DosDateTime {
+    let second: u8 = ((ts << 1u32) & 0x3Eu32).to_u8()
+    let minute: u8 = ((ts >> 5u32) & 0x3Fu32).to_u8()
+    let hour: u8 = ((ts >> 11u32) & 0x1Fu32).to_u8()
+    let day: u8 = ((ts >> 16u32) & 0x1Fu32).to_u8()
+    let month: u8 = ((ts >> 21u32) & 0x0Fu32).to_u8()
+    let year: u16 = (1980u32 + ((ts >> 25u32) & 0x7Fu32)).to_u16()
+    DosDateTime { year, month, day, hour, minute, second }
+}
+
+/// Encodes a `DosDateTime` into a 32-bit MS-DOS packed timestamp.
+pub fn encode_msdos_datetime(dt: DosDateTime) -> u32 {
+    let y: u32 = if dt.year >= 1980u16 {
+        let diff: u32 = (dt.year - 1980u16).to_u32()
+        if diff > 127u32 { 127u32 } else { diff }
+    } else {
+        0u32
+    }
+    let m: u32 = (dt.month.to_u32()) & 0x0Fu32
+    let d: u32 = (dt.day.to_u32()) & 0x1Fu32
+    let h: u32 = (dt.hour.to_u32()) & 0x1Fu32
+    let min: u32 = (dt.minute.to_u32()) & 0x3Fu32
+    let s2: u32 = ((dt.second.to_u32()) >> 1u32) & 0x1Fu32
+    (y << 25u32) | (m << 21u32) | (d << 16u32) | (h << 11u32) | (min << 5u32) | s2
+}
+
+/// Converts a Windows 64-bit FILETIME (100-ns intervals since 1601-01-01 UTC) to
+/// Unix seconds since 1970-01-01 UTC (`Option.None` if out of `i64` range).
+pub fn filetime_to_unix_secs(filetime: u64) -> Option<i64> {
+    if filetime > 0x7FFF_FFFF_FFFF_FFFFu64 {
+        return .None
+    }
+    let epoch_offset: i64 = 116_444_736_000_000_000i64
+    let ft: i64 = filetime.to_i64()
+    if ft >= epoch_offset {
+        .Some((ft - epoch_offset) / 10_000_000i64)
+    } else {
+        let neg: i64 = epoch_offset - ft
+        let q: i64 = neg / 10_000_000i64
+        let r: i64 = neg % 10_000_000i64
+        if r == 0i64 { .Some(0i64 - q) } else { .Some(0i64 - q - 1i64) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { LhaError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn check_bounds(data_len: u64, pos: u64, needed: u64) fails { LhaError } {
+    if pos > data_len {
+        fail .Truncated { needed, available: 0u64 }
+    }
+    let avail: u64 = data_len - pos
+    if needed > avail {
+        fail .Truncated { needed, available: avail }
+    }
+}

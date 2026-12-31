@@ -1,0 +1,914 @@
+/// Comprehensive unit and integration tests for `lha_archive`:
+/// CRC-16-IBM, Header Levels 0/1/2/3, Extended Headers, pathname & comment normalization,
+/// stored & directory entries, Huffman tree validation (including deep >12-bit trees),
+/// `-lh5-` encode/decode round-trips, `LhaWriter` interop, and anti-zip-bomb `LhaLimits`.
+namespace lha_archive
+
+// ---------------------------------------------------------------------------
+// 1. CRC-16-IBM (0xA001 reflected)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn crc16_reference_bytewise(data: [u8]) -> u16 {
+    let c: u16 = 0u16
+    let i: u64 = 0u64
+    while i < data.len() {
+        let idx: u64 = ((c ^ data[i].to_u16()) & 0xFFu16).to_u64()
+        c = (c >> 8u16) ^ CRC16_TABLE[idx]
+        i += 1u64
+    }
+    c
+}
+
+test "crc16_ibm_standard_check_vector_and_slicing4_parity" {
+    let empty: [u8; 0] = []
+    assert crc16(empty) == 0x0000u16
+    // Standard CRC-16/ARC ("123456789") check value is 0xBB3D
+    let check_vec: Vec<u8> = std.bytes.of_str("123456789")
+    assert crc16(check_vec.view_of()) == 0xBB3Du16
+    assert crc16_reference_bytewise(check_vec.view_of()) == 0xBB3Du16
+
+    // Incremental update matches full digest
+    let acc: Crc16 = Crc16.new()
+    acc.update(check_vec.view_of()[0u64..4u64])
+    acc.update_byte(check_vec[4u64])
+    acc.update(check_vec.view_of()[5u64..9u64])
+    assert acc.sum16() == 0xBB3Du16
+    acc.reset()
+    assert acc.sum16() == 0u16
+
+    // Parity across lengths 0..=131 (all mod-4 tail alignments)
+    let buf: Vec<u8> = Vec.with_capacity_u8(131u64)
+    let n: u64 = 0u64
+    while n <= 131u64 {
+        let fast: u16 = crc16(buf.view_of())
+        let slow: u16 = crc16_reference_bytewise(buf.view_of())
+        assert fast == slow
+        buf.push(((n * 73u64 + 19u64) & 0xFFu64).to_u8())
+        n += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Method, OS Type, and Timestamp Helpers
+// ---------------------------------------------------------------------------
+
+test "compression_method_and_os_type_roundtrip" {
+    let methods: [CompressionMethod; 14] = [
+        .Lh0, .Lh1, .Lh4, .Lh5, .Lh6, .Lh7, .Lhx,
+        .Lhd, .Lz4, .Lzs, .Lz5, .Pm0, .Pm1, .Pm2,
+    ]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let m: CompressionMethod = methods[i]
+        let raw: [u8; 5] = m.to_bytes()
+        assert CompressionMethod.from_bytes(raw) == m
+        i += 1u64
+    }
+    assert CompressionMethod.Lh0.is_stored()
+    assert CompressionMethod.Lz4.is_stored()
+    assert CompressionMethod.Pm0.is_stored()
+    assert !CompressionMethod.Lh5.is_stored()
+    assert CompressionMethod.Lhd.is_directory()
+    assert CompressionMethod.Lh5.is_compressed()
+    assert !CompressionMethod.Lhd.is_compressed()
+    assert CompressionMethod.Lh4.is_decoder_supported()
+    assert CompressionMethod.Lh5.is_decoder_supported()
+    assert CompressionMethod.Lh6.is_decoder_supported()
+    assert CompressionMethod.Lh7.is_decoder_supported()
+    assert !CompressionMethod.Lh1.is_decoder_supported()
+    assert !CompressionMethod.Lhd.is_decoder_supported()
+    assert CompressionMethod.from_bytes([0x2Du8, 0x78u8, 0x78u8, 0x78u8, 0x2Du8]) == .Unknown
+
+    assert OsType.from_byte(0x55u8) == .Unix
+    assert OsType.Unix.to_byte() == 0x55u8
+    assert OsType.from_byte(0x4Du8) == .MsDos
+    assert OsType.from_byte(0x41u8) == .Amiga
+    assert OsType.from_byte(0x32u8) == .Os2
+    assert OsType.from_byte(0xFFu8) == .Unknown { raw: 0xFFu8 }
+
+    let dt: DosDateTime = DosDateTime {
+        year: 2026u16,
+        month: 12u8,
+        day: 31u8,
+        hour: 23u8,
+        minute: 59u8,
+        second: 58u8,
+    }
+    let packed: u32 = encode_msdos_datetime(dt)
+    assert decode_msdos_datetime(packed) == dt
+
+    // Windows FILETIME for 2010-01-01 05:00:00 UTC = (1262322000 + 11644473600) * 1e7
+    assert filetime_to_unix_secs(129_067_956_000_000_000u64) == .Some(1_262_322_000i64)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Header Parsing Errors (Matching delharc header_parse_errors)
+// ---------------------------------------------------------------------------
+
+test "header_parse_empty_and_terminator" {
+    let empty: [u8; 0] = []
+    assert parse_header_at(empty, 0u64, LhaLimits.default())? == .None
+    let z1: [u8; 1] = [0u8]
+    assert parse_header_at(z1, 0u64, LhaLimits.default())? == .None
+    let z2: [u8; 2] = [0u8, 0xFFu8]
+    assert parse_header_at(z2, 0u64, LhaLimits.default())? == .None
+}
+
+test "header_parse_rejects_malformed_levels_sizes_and_checksums" {
+    let lim: LhaLimits = LhaLimits.default()
+
+    // Unknown level 4
+    let bad_lvl: [u8; 21] = [
+        0x01u8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x04u8,
+    ]
+    let r1: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_lvl, 0u64, lim)
+    assert r1 == .Err(.UnknownHeaderLevel { level: 4u8 })
+
+    // Bad Level 3 signature (b0 == 8 instead of 4)
+    let bad_l3: [u8; 32] = [
+        0x08u8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x03u8, 0u8, 0u8, 0x4Du8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let r2: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_l3, 0u64, lim)
+    assert r2 == .Err(.BadLevel3Signature)
+
+    // Level 0 wrapping sum mismatch (header_len=0x16, csum=0)
+    let bad_sum: [u8; 24] = [
+        0x16u8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r3: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_sum, 0u64, lim)
+    assert r3 is .Err(.HeaderChecksumMismatch { .. })
+
+    // Level 0 size mismatch (header_len=0x15 < 22)
+    let bad_l0sz: [u8; 24] = [
+        0x15u8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r4: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_l0sz, 0u64, lim)
+    assert r4 == .Err(.HeaderSizeMismatch)
+
+    // Level 2 duplicate Common (0x00) header
+    let dup_common: [u8; 36] = [
+        0x24u8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x02u8, 0u8, 0u8, 0x4Du8, 0x05u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r5: Result<Option<LhaEntry>, LhaError> = try parse_header_at(dup_common, 0u64, lim)
+    assert r5 == .Err(.DuplicateCommonHeader)
+
+    // Level 2 Common Header CRC-16 mismatch
+    let bad_hcrc: [u8; 31] = [
+        0x1Fu8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x02u8, 0u8, 0u8, 0x4Du8, 0x05u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r6: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_hcrc, 0u64, lim)
+    assert r6 is .Err(.HeaderCrcMismatch { .. })
+
+    // Level 2 extended header size too small (len == 2 <= 2)
+    let bad_eh: [u8; 28] = [
+        0x1Cu8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x02u8, 0u8, 0u8, 0x4Du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r7: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_eh, 0u64, lim)
+    assert r7 == .Err(.InvalidExtendedHeader)
+
+    // Level 1 skip size smaller than extra headers
+    let bad_skip: [u8; 27] = [
+        0x19u8, 0xCFu8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x4Du8, 0x03u8, 0x00u8,
+    ]
+    let r8: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_skip, 0u64, lim)
+    assert r8 == .Err(.SkipSizeMismatch)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Synthetic Level 3 Header + 64-bit File Sizes (0x42) + Unix 0x50..0x54
+// ---------------------------------------------------------------------------
+
+test "level3_header_with_extended_headers_and_64bit_sizes" {
+    // Build a valid Level 3 header carrying 0x00 Common CRC, 0x01 Filename, 0x02 Path,
+    // 0x42 64-bit sizes, 0x50 Unix perm, 0x51 uid/gid, 0x52 group, 0x53 owner, 0x54 mtime.
+    let payload_str: Vec<u8> = std.bytes.of_str("Level3-Payload!")
+    let file_crc: u16 = crc16(payload_str.view_of())
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Level 3 base: word_size=4, 0, method="-lh0-", comp=15, orig=15, mtime, attr, level=3, crc, os='U'
+    b.push_byte(4u8)
+    b.push_byte(0u8)
+    b.push_str("-lh0-")
+    b.push_u32_le(15u32)
+    b.push_u32_le(15u32)
+    b.push_u32_le(1_700_000_123u32)
+    b.push_byte(0x20u8)
+    b.push_byte(3u8)
+    b.push_u16_le(file_crc)
+    b.push_byte(0x55u8) // 'U' Unix
+    let total_len_off: u64 = b.len()
+    b.push_u32_le(0u32) // long_header_len placeholder
+    // first_extra_len = 1 + 2 + 4 = 7 (Common 0x00)
+    b.push_u32_le(7u32)
+
+    // Extra 1: Common CRC-16 (0x00, 2B placeholder, next_len = 1+8+4 = 13)
+    b.push_byte(EXT_HEADER_COMMON)
+    let crc_off: u64 = b.len()
+    b.push_u16_le(0u16)
+    b.push_u32_le(13u32)
+
+    // Extra 2: Filename (0x01, "data.bin", next_len = 1+8+4 = 13)
+    b.push_byte(EXT_HEADER_FILENAME)
+    b.push_str("data.bin")
+    b.push_u32_le(13u32)
+
+    // Extra 3: Path (0x02, "var\xFFlib\xFF", next_len = 1+16+4 = 21)
+    b.push_byte(EXT_HEADER_PATH)
+    b.push_str("var")
+    b.push_byte(0xFFu8)
+    b.push_str("lib")
+    b.push_byte(0xFFu8)
+    b.push_u32_le(21u32)
+
+    // Extra 4: 64-bit File Sizes (0x42, 15u64, 15u64, next_len = 1+2+4 = 7)
+    b.push_byte(EXT_HEADER_FILE_SIZES)
+    b.push_u64_le(15u64)
+    b.push_u64_le(15u64)
+    b.push_u32_le(7u32)
+
+    // Extra 5: Unix perm (0x50, 0x81A4, next_len = 1+4+4 = 9)
+    b.push_byte(EXT_HEADER_UNIX_PERM)
+    b.push_u16_le(UNIX_PERM_DEFAULT_FILE)
+    b.push_u32_le(9u32)
+
+    // Extra 6: Unix GID/UID (0x51, gid=200, uid=1000, next_len = 1+5+4 = 10)
+    b.push_byte(EXT_HEADER_UNIX_UIDGID)
+    b.push_u16_le(200u16)
+    b.push_u16_le(1000u16)
+    b.push_u32_le(10u32)
+
+    // Extra 7: Unix group (0x52, "staff", next_len = 1+3+4 = 8)
+    b.push_byte(EXT_HEADER_UNIX_GROUP)
+    b.push_str("staff")
+    b.push_u32_le(8u32)
+
+    // Extra 8: Unix owner (0x53, "leo", next_len = 1+4+4 = 9)
+    b.push_byte(EXT_HEADER_UNIX_OWNER)
+    b.push_str("leo")
+    b.push_u32_le(9u32)
+
+    // Extra 9: Unix mtime (0x54, 1700000999, next_len = 0)
+    b.push_byte(EXT_HEADER_UNIX_TIME)
+    b.push_u32_le(1_700_000_999u32)
+    b.push_u32_le(0u32)
+
+    let hdr_len: u64 = b.len()
+    b.put_u32_le(total_len_off, hdr_len.to_u32())
+    let hcrc: u16 = crc16(b.view_range(0u64, hdr_len))
+    b.put_u16_le(crc_off, hcrc)
+    b.push_bytes(payload_str.view_of())
+    b.push_byte(0u8)
+
+    let raw: Vec<u8> = b.into_vec()
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let .Some(e) = it.next(raw.view_of())? else {
+        assert false
+        return
+    }
+    assert e.level == 3u8
+    assert e.method == .Lh0
+    assert e.os_type(raw.view_of()) == .Unix
+    assert e.has_header_crc
+    assert e.header_crc == hcrc
+    assert e.parse_pathname(raw.view_of()) == "var/lib/data.bin"
+    assert e.unix_permissions(raw.view_of()) == .Some(UNIX_PERM_DEFAULT_FILE)
+    assert e.unix_uid_gid(raw.view_of()) == .Some((1000u16, 200u16))
+    assert e.unix_mtime(raw.view_of()) == .Some(1_700_000_999i64)
+    if e.unix_group_name(raw.view_of()) is .Some(g) {
+        assert std.bytes.to_str(g)? == "staff"
+    } else {
+        assert false
+    }
+    if e.unix_user_name(raw.view_of()) is .Some(u) {
+        assert std.bytes.to_str(u)? == "leo"
+    } else {
+        assert false
+    }
+    let body: Vec<u8> = extract_entry(raw.view_of(), e)?
+    assert std.bytes.to_str(body.view_of())? == "Level3-Payload!"
+    assert it.next(raw.view_of())? == .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. Huffman Table Validation & Deep (>12-bit) Fallback Tree
+// ---------------------------------------------------------------------------
+
+test "huff_table_validation_and_deep_tree_fallback" {
+    let tbl: HuffTable = HuffTable.new(12u32, 512u64)
+
+    // Invalid trees must fail cleanly
+    let empty: [u8; 0] = []
+    assert (try tbl.build(empty)) == .Err(.CorruptHuffmanTree)
+    assert (try tbl.build([1u8])) == .Err(.CorruptHuffmanTree)
+    assert (try tbl.build([1u8, 1u8, 1u8])) == .Err(.CorruptHuffmanTree)
+    assert (try tbl.build([2u8, 2u8, 2u8])) == .Err(.CorruptHuffmanTree)
+    assert (try tbl.build([0u8, 0u8, 0u8])) == .Err(.CorruptHuffmanTree)
+
+    // Valid deep tree of depth 16 (> 12-bit LUT): lengths [1, 2, 3, ..., 15, 16, 16]
+    let deep: [u8; 17] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 16u8,
+    ]
+    tbl.build(deep)?
+    // Canonical codes:
+    // sym 0: 0 (1b)
+    // sym 15: 1111111111111110 (16b) = 0xFFFE
+    // sym 16: 1111111111111111 (16b) = 0xFFFF
+    let bits: [u8; 6] = [0x7Fu8, 0xFFu8, 0x7Fu8, 0xFFu8, 0x80u8, 0x00u8]
+    // Stream bits: 0 | 1111111_11111111_0 | 1111111_11111111_1 | 0...
+    // Wait: pack cleanly:
+    // sym 15 (0xFFFE) + sym 16 (0xFFFF) + sym 0 (0) + sym 1 (10)
+    let bits2: [u8; 5] = [0xFFu8, 0xFEu8, 0xFFu8, 0xFFu8, 0x40u8]
+    let br: BitReader = BitReader.new(bits2)
+    assert tbl.decode(mut br, bits2)? == 15u16
+    assert tbl.decode(mut br, bits2)? == 16u16
+    assert tbl.decode(mut br, bits2)? == 0u16
+    assert tbl.decode(mut br, bits2)? == 1u16
+    let _ = bits
+
+    // Extreme depth 255 tree (256 leaves: lengths 1..=255 plus second 255)
+    let d255: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let k: u64 = 1u64
+    while k <= 255u64 {
+        d255.push(k.to_u8())
+        k += 1u64
+    }
+    d255.push(255u8)
+    tbl.build(d255.view_of())?
+    // 32 bytes of 0xFF => 256 one-bits -> decodes sym 255!
+    let all_ones: [u8; 32] = [0xFFu8; 32]
+    let br2: BitReader = BitReader.new(all_ones)
+    assert tbl.decode(mut br2, all_ones)? == 255u16
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pure-Blood `-lh5-` Encoder & Decoder Round-Trips
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn test_lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "lh5_roundtrip_edge_cases_empty_single_rle_and_text" {
+    // Empty
+    let empty: [u8; 0] = []
+    let enc0: Vec<u8> = encode_lh5(empty)
+    assert enc0.len() == 0u64
+    let dec0: Vec<u8> = decode_lh5(enc0.view_of(), 0u64)?
+    assert dec0.len() == 0u64
+
+    // Single byte (tests single-symbol CT + empty OT)
+    let one: [u8; 1] = [0x5Au8]
+    let enc1: Vec<u8> = encode_lh5(one)
+    let dec1: Vec<u8> = decode_lh5(enc1.view_of(), 1u64)?
+    assert dec1.len() == 1u64 && dec1[0u64] == 0x5Au8
+
+    // Pure RLE run of 5000 identical bytes (tests overlapping distance=1 match copy!)
+    let rle: Vec<u8> = Vec.filled(5000u64, 0x41u8)
+    let enc_rle: Vec<u8> = encode_lh5(rle.view_of())
+    assert enc_rle.len() < 100u64
+    let dec_rle: Vec<u8> = decode_lh5(enc_rle.view_of(), 5000u64)?
+    assert std.bytes.eq(dec_rle.view_of(), rle.view_of())
+
+    // Structured multi-block payload (> 16,384 commands) exercising 8 KiB sliding window
+    let big: Vec<u8> = Vec.with_capacity_u8(42_000u64)
+    let i: u64 = 0u64
+    let x: u64 = 0x1234_5678_9ABC_DEF0u64
+    while i < 42_000u64 {
+        if (i % 128u64) < 80u64 {
+            // Pseudo-random incompressible segment to force > 16384 commands
+            x = test_lcg_next(x)
+            big.push(((x >> 16u64) & 0xFFu64).to_u8())
+        } else {
+            // Highly compressible repeating motif
+            big.push((0x61u64 + (i % 13u64)).to_u8())
+        }
+        i += 1u64
+    }
+    let enc_big: Vec<u8> = encode_lh5(big.view_of())
+    assert enc_big.len() < big.len()
+    let dec_big: Vec<u8> = decode_lh5(enc_big.view_of(), big.len())?
+    assert std.bytes.eq(dec_big.view_of(), big.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 7. LhaWriter Round-Trips (Levels 0, 1, 2; `-lh0-`, `-lh5-`, `-lhd-`)
+// ---------------------------------------------------------------------------
+
+test "lha_writer_roundtrip_levels_0_1_2_mixed_methods_and_dirs" {
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh5)
+
+    // Entry 0: Level 2 directory
+    w.add_directory("src/codecs")?
+
+    // Entry 1: Level 2 -lh5- compressed file with comment & Unix perm
+    let f1: Vec<u8> = std.bytes.of_str(
+        "Pure Blood LHA/LZH codec with Header Levels 0/1/2/3 and -lh5- LZSS + Huffman!\n"
+    )
+    let f1_rep: Vec<u8> = Vec.with_capacity_u8(f1.len() * 20u64)
+    let r: u64 = 0u64
+    while r < 20u64 {
+        let j: u64 = 0u64
+        while j < f1.len() {
+            f1_rep.push(f1[j])
+            j += 1u64
+        }
+        r += 1u64
+    }
+    let opts1: WriteEntryOptions = WriteEntryOptions {
+        unix_timestamp: 1_710_000_000u32,
+        unix_perm: .Some(UNIX_PERM_DEFAULT_FILE),
+    }
+    w.add_file_with_options("src/codecs/lh5.txt", f1_rep.view_of(), opts1, .Some("compressed note"))?
+
+    // Entry 2: Level 1 -lh0- stored file in subdirectory
+    w.set_level(.Level1)
+    w.set_method(.Lh0)
+    let f2: Vec<u8> = std.bytes.of_str("stored level 1 payload 0123456789")
+    w.add_file("docs/guide/readme.md", f2.view_of())?
+
+    // Entry 3: Level 1 -lh5- compressed file
+    w.set_method(.Lh5)
+    w.add_file("docs/guide/repeat.txt", f1_rep.view_of())?
+
+    // Entry 4: Level 0 -lh0- stored file
+    w.set_level(.Level0)
+    w.set_method(.Lh0)
+    let f4: Vec<u8> = std.bytes.of_str("legacy level 0 file")
+    w.add_file("legacy/old.txt", f4.view_of())?
+
+    // Entry 5: Level 2 empty file (0 bytes)
+    w.set_level(.Level2)
+    w.set_method(.Lh5)
+    let empty: [u8; 0] = []
+    w.add_file("empty.dat", empty)?
+
+    let arc: Vec<u8> = w.finish()
+    let raw: [u8] = arc.view_of()
+
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let dec: LhaDecoder = LhaDecoder.new()
+    let out: Vec<u8> = Vec.with_capacity_u8(4096u64)
+
+    // Verify entry 0: dir
+    let .Some(e0) = it.next(raw)? else { assert false; return }
+    assert e0.level == 2u8 && e0.method == .Lhd && e0.is_directory(raw)
+    assert e0.has_header_crc
+    assert e0.parse_pathname(raw) == "src/codecs/"
+    assert dec.extract_entry_into(raw, e0, LhaLimits.default(), mut out)? == 0u64
+
+    // Verify entry 1: L2 -lh5-
+    let .Some(e1) = it.next(raw)? else { assert false; return }
+    assert e1.level == 2u8 && e1.method == .Lh5 && !e1.is_directory(raw)
+    assert e1.has_header_crc
+    assert e1.compressed_size < e1.original_size
+    assert e1.parse_pathname(raw) == "src/codecs/lh5.txt"
+    assert e1.parse_comment(raw) == .Some("compressed note")
+    assert e1.unix_permissions(raw) == .Some(UNIX_PERM_DEFAULT_FILE)
+    assert e1.unix_mtime(raw) == .Some(1_710_000_000i64)
+    out.clear()
+    assert dec.extract_entry_into(raw, e1, LhaLimits.default(), mut out)? == f1_rep.len()
+    assert std.bytes.eq(out.view_of(), f1_rep.view_of())
+
+    // Verify entry 2: L1 -lh0-
+    let .Some(e2) = it.next(raw)? else { assert false; return }
+    assert e2.level == 1u8 && e2.method == .Lh0 && e2.has_header_crc
+    assert e2.parse_pathname(raw) == "docs/guide/readme.md"
+    out.clear()
+    assert dec.extract_entry_into(raw, e2, LhaLimits.default(), mut out)? == f2.len()
+    assert std.bytes.eq(out.view_of(), f2.view_of())
+
+    // Verify entry 3: L1 -lh5-
+    let .Some(e3) = it.next(raw)? else { assert false; return }
+    assert e3.level == 1u8 && e3.method == .Lh5 && e3.has_header_crc
+    assert e3.parse_pathname(raw) == "docs/guide/repeat.txt"
+    out.clear()
+    assert dec.extract_entry_into(raw, e3, LhaLimits.default(), mut out)? == f1_rep.len()
+    assert std.bytes.eq(out.view_of(), f1_rep.view_of())
+
+    // Verify entry 4: L0 -lh0-
+    let .Some(e4) = it.next(raw)? else { assert false; return }
+    assert e4.level == 0u8 && e4.method == .Lh0 && !e4.has_header_crc
+    assert e4.parse_pathname(raw) == "legacy/old.txt"
+    out.clear()
+    assert dec.extract_entry_into(raw, e4, LhaLimits.default(), mut out)? == f4.len()
+    assert std.bytes.eq(out.view_of(), f4.view_of())
+
+    // Verify entry 5: empty file
+    let .Some(e5) = it.next(raw)? else { assert false; return }
+    assert e5.level == 2u8 && e5.original_size == 0u64 && !e5.is_directory(raw)
+    assert e5.parse_pathname(raw) == "empty.dat"
+    out.clear()
+    assert dec.extract_entry_into(raw, e5, LhaLimits.default(), mut out)? == 0u64
+
+    assert it.next(raw)? == .None
+}
+
+// ---------------------------------------------------------------------------
+// 8. Corrupted Header CRC-16, Corrupted File CRC-16, Stored Codecs, & Limits
+// ---------------------------------------------------------------------------
+
+test "reject_corrupted_header_crc_and_file_crc" {
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh0)
+    let body: Vec<u8> = std.bytes.of_str("integrity check payload!")
+    w.add_file("check.txt", body.view_of())?
+    let arc: Vec<u8> = w.finish()
+
+    // Flip 1 byte in payload -> header still valid, extraction MUST fail FileCrcMismatch
+    let bad_file: Vec<u8> = Vec.with_capacity_u8(arc.len())
+    let i: u64 = 0u64
+    while i < arc.len() {
+        bad_file.push(arc[i])
+        i += 1u64
+    }
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let .Some(e) = it.next(bad_file.view_of())? else { assert false; return }
+    bad_file[e.data_start] = bad_file[e.data_start] ^ 0x01u8
+    let res_f: Result<Vec<u8>, LhaError> = try extract_entry(bad_file.view_of(), e)
+    assert res_f is .Err(.FileCrcMismatch { .. })
+
+    // Flip 1 byte in Level 2 header timestamp -> parse_header_at MUST fail HeaderCrcMismatch
+    let bad_hdr: Vec<u8> = Vec.with_capacity_u8(arc.len())
+    i = 0u64
+    while i < arc.len() {
+        bad_hdr.push(arc[i])
+        i += 1u64
+    }
+    bad_hdr[15u64] = bad_hdr[15u64] ^ 0x80u8
+    let res_h: Result<Option<LhaEntry>, LhaError> = try parse_header_at(bad_hdr.view_of(), 0u64, LhaLimits.default())
+    assert res_h is .Err(.HeaderCrcMismatch { .. })
+}
+
+test "anti_zip_bomb_limits_enforced" {
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh5)
+    let big: Vec<u8> = Vec.filled(4096u64, 0x42u8)
+    w.add_file("bomb1.bin", big.view_of())?
+    w.add_file("bomb2.bin", big.view_of())?
+    let arc: Vec<u8> = w.finish()
+    let raw: [u8] = arc.view_of()
+
+    // max_unpacked_bytes limit blocks extraction
+    let lim_unp: LhaLimits = LhaLimits { max_unpacked_bytes: 1024u64 }
+    let it: LhaEntryIter = LhaEntryIter.with_limits(lim_unp)
+    let .Some(e) = it.next(raw)? else { assert false; return }
+    let dec: LhaDecoder = LhaDecoder.new()
+    let out: Vec<u8> = Vec.new()
+    let r1: Result<u64, LhaError> = try dec.extract_entry_into(raw, e, lim_unp, mut out)
+    assert r1 == .Err(.LimitExceeded { limit: 1024u64, actual: 4096u64 })
+    assert out.len() == 0u64
+
+    // max_entries limit blocks second entry
+    let lim_ent: LhaLimits = LhaLimits { max_entries: 1u64 }
+    let it2: LhaEntryIter = LhaEntryIter.with_limits(lim_ent)
+    let _ = it2.next(raw)?
+    let r2: Result<Option<LhaEntry>, LhaError> = try it2.next(raw)
+    assert r2 == .Err(.LimitExceeded { limit: 1u64, actual: 2u64 })
+
+    // max_header_bytes limit blocks oversized header
+    let lim_hdr: LhaLimits = LhaLimits { max_header_bytes: 20u64 }
+    let r3: Result<Option<LhaEntry>, LhaError> = try parse_header_at(raw, 0u64, lim_hdr)
+    assert r3 is .Err(.LimitExceeded { .. })
+
+    // max_extra_headers limit blocks extra header chain
+    let lim_eh: LhaLimits = LhaLimits { max_extra_headers: 1u64 }
+    let r4: Result<Option<LhaEntry>, LhaError> = try parse_header_at(raw, 0u64, lim_eh)
+    assert r4 is .Err(.LimitExceeded { .. })
+}
+
+test "stored_aliases_lz4_and_pm0_plus_path_security_stripping" {
+    // Build a Level 0 archive with -lz4-, -pm0-, and malicious path "../../etc/../passwd"
+    let payload: Vec<u8> = std.bytes.of_str("stored-alias-ok")
+    let fcrc: u16 = crc16(payload.view_of())
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let name: str = "/../dir/./..\\safe.txt"
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    let hlen: u8 = (22u64 + nb.len()).to_u8()
+    // Entry 1: -lz4-
+    let h1: u64 = b.len()
+    b.push_byte(hlen)
+    b.push_byte(0u8)
+    b.push_str("-lz4-")
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u32_le(0x5821_0000u32)
+    b.push_byte(0x20u8)
+    b.push_byte(0u8)
+    b.push_byte(nb.len().to_u8())
+    b.push_bytes(nb.view_of())
+    b.push_u16_le(fcrc)
+    b.set(h1 + 1u64, wrapping_sum_u8(b.view_range(h1 + 2u64, b.len())))
+    b.push_bytes(payload.view_of())
+
+    // Entry 2: -pm0- with extended area comment
+    let h2: u64 = b.len()
+    let nm2: Vec<u8> = std.bytes.of_str("pm.bin")
+    let cmt: Vec<u8> = std.bytes.of_str("PMarc comment")
+    b.push_byte((22u64 + nm2.len() + cmt.len()).to_u8())
+    b.push_byte(0u8)
+    b.push_str("-pm0-")
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u32_le(0x5821_0000u32)
+    b.push_byte(0x20u8)
+    b.push_byte(0u8)
+    b.push_byte(nm2.len().to_u8())
+    b.push_bytes(nm2.view_of())
+    b.push_u16_le(fcrc)
+    b.push_bytes(cmt.view_of())
+    b.set(h2 + 1u64, wrapping_sum_u8(b.view_range(h2 + 2u64, b.len())))
+    b.push_bytes(payload.view_of())
+    b.push_byte(0u8)
+
+    let raw: Vec<u8> = b.into_vec()
+    let it: LhaEntryIter = LhaEntryIter.new()
+
+    let .Some(e1) = it.next(raw.view_of())? else { assert false; return }
+    assert e1.method == .Lz4
+    assert e1.parse_pathname(raw.view_of()) == "dir/safe.txt"
+    let sl1: [u8] = extract_stored_slice(raw.view_of(), e1)?
+    assert std.bytes.eq(sl1, payload.view_of())
+
+    let .Some(e2) = it.next(raw.view_of())? else { assert false; return }
+    assert e2.method == .Pm0
+    assert e2.parse_pathname(raw.view_of()) == "pm.bin"
+    assert e2.parse_comment(raw.view_of()) == .Some("PMarc comment")
+    let out2: [u8; 32] = [0u8; 32]
+    let n2: u64 = extract_stored_into(raw.view_of(), e2, mut out2)?
+    assert n2 == payload.len()
+    assert std.bytes.eq(out2[0u64..n2], payload.view_of())
+}
+
+test "level2_padding_byte_and_osk_length_quirk" {
+    // Construct a Level 2 entry whose raw_total would be 256 (low byte 0x00) to trigger
+    // the 1-byte padding path in LhaWriter and verify LhaEntryIter parses it cleanly.
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh0)
+    // 26 base + 5 common + (3 + name_len) = 256 -> name_len = 222
+    let nm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(222u64)
+    let i: u64 = 0u64
+    while i < 218u64 {
+        nm.push_byte(0x61u8)
+        i += 1u64
+    }
+    nm.push_str(".txt")
+    let long_name: str = nm.to_str()?
+    let body: Vec<u8> = std.bytes.of_str("pad-ok")
+    w.add_file(long_name, body.view_of())?
+    let arc: Vec<u8> = w.finish()
+    // Verify low byte of total_header_size is 0x01 (257), not 0x00
+    assert arc[0u64] == 1u8 && arc[1u64] == 1u8
+
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let .Some(e) = it.next(arc.view_of())? else { assert false; return }
+    assert e.level == 2u8 && e.has_header_crc
+    assert e.parse_pathname(arc.view_of()) == long_name
+    let back: Vec<u8> = extract_entry(arc.view_of(), e)?
+    assert std.bytes.eq(back.view_of(), body.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 9. Extra Edge-Case & Compatibility Tests
+// ---------------------------------------------------------------------------
+
+test "amiga_lh0_empty_directory_quirk" {
+    // 1. Level 0 -lh0- with trailing '/' and 0 bytes => is_directory() == true
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let nm: Vec<u8> = std.bytes.of_str("amiga_dir/")
+    b.push_byte((22u64 + nm.len()).to_u8())
+    b.push_byte(0u8)
+    b.push_str("-lh0-")
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0x5821_0000u32)
+    b.push_byte(0x20u8)
+    b.push_byte(0u8)
+    b.push_byte(nm.len().to_u8())
+    b.push_bytes(nm.view_of())
+    b.push_u16_le(0u16)
+    b.set(1u64, wrapping_sum_u8(b.view_range(2u64, b.len())))
+    b.push_byte(0u8)
+    let raw: Vec<u8> = b.into_vec()
+
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let .Some(e) = it.next(raw.view_of())? else { assert false; return }
+    assert e.method == .Lh0 && e.original_size == 0u64
+    assert e.is_directory(raw.view_of())
+    assert e.parse_pathname(raw.view_of()) == "amiga_dir/"
+}
+
+test "level2_osk_minus2_header_length_quirk" {
+    // Matches upstream parser.rs test: long_header_len = 0x1E (30) while actual parsed len = 32
+    let data: [u8; 32] = [
+        0x1Eu8, 0x00u8, 0x2Du8, 0x6Cu8, 0x68u8, 0x30u8, 0x2Du8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x20u8, 0x02u8, 0u8, 0u8, 0x4Du8, 0x03u8, 0x00u8,
+        0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let .Some(e) = parse_header_at(data, 0u64, LhaLimits.default())? else {
+        assert false
+        return
+    }
+    assert e.level == 2u8 && e.data_start == 32u64
+}
+
+test "level0_unix_extended_area_metadata" {
+    // Level 0 with 12-byte Unix extended area: 'U', minor=0, mtime(u32), mode(u16), uid(u16), gid(u16)
+    let payload: Vec<u8> = std.bytes.of_str("unix0")
+    let fcrc: u16 = crc16(payload.view_of())
+    let nm: Vec<u8> = std.bytes.of_str("script.sh")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte((22u64 + nm.len() + 12u64).to_u8())
+    b.push_byte(0u8)
+    b.push_str("-lh0-")
+    b.push_u32_le(5u32)
+    b.push_u32_le(5u32)
+    b.push_u32_le(0x5821_0000u32)
+    b.push_byte(0x20u8)
+    b.push_byte(0u8)
+    b.push_byte(nm.len().to_u8())
+    b.push_bytes(nm.view_of())
+    b.push_u16_le(fcrc)
+    // 12-byte Unix extended area
+    b.push_byte(0x55u8) // 'U'
+    b.push_byte(0u8)    // minor 0
+    b.push_u32_le(1_600_000_000u32) // mtime
+    b.push_u16_le(0x81EDu16) // -rwxr-xr-x (0100755)
+    b.push_u16_le(501u16)    // uid
+    b.push_u16_le(20u16)     // gid
+    b.set(1u64, wrapping_sum_u8(b.view_range(2u64, b.len())))
+    b.push_bytes(payload.view_of())
+    b.push_byte(0u8)
+    let raw: Vec<u8> = b.into_vec()
+
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let .Some(e) = it.next(raw.view_of())? else { assert false; return }
+    assert e.level == 0u8
+    assert e.os_type(raw.view_of()) == .Unix
+    assert e.unix_mtime(raw.view_of()) == .Some(1_600_000_000i64)
+    assert e.unix_permissions(raw.view_of()) == .Some(0x81EDu16)
+    assert e.unix_uid_gid(raw.view_of()) == .Some((501u16, 20u16))
+}
+
+test "sfx_prefix_with_entry_iter_at_offset" {
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh5)
+    w.add_file("bin/app.txt", std.bytes.of_str("self-extracting archive payload!!").view_of())?
+    let arc: Vec<u8> = w.finish()
+
+    // Prepend 64-byte dummy SFX stub
+    let sfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + arc.len())
+    let i: u64 = 0u64
+    while i < 64u64 {
+        sfx.push_byte(0x90u8)
+        i += 1u64
+    }
+    sfx.push_bytes(arc.view_of())
+    let raw: Vec<u8> = sfx.into_vec()
+
+    let it: LhaEntryIter = LhaEntryIter.at_offset(64u64, LhaLimits.default())
+    let .Some(e) = it.next(raw.view_of())? else { assert false; return }
+    assert e.parse_pathname(raw.view_of()) == "bin/app.txt"
+    let body: Vec<u8> = extract_entry(raw.view_of(), e)?
+    assert std.bytes.to_str(body.view_of())? == "self-extracting archive payload!!"
+    assert it.next(raw.view_of())? == .None
+}
+
+test "bit_writer_and_bit_reader_widths_1_to_24" {
+    let bw: BitWriter = BitWriter.new()
+    let buf: Vec<u8> = Vec.with_capacity_u8(128u64)
+    let width: u32 = 1u32
+    while width <= 24u32 {
+        let mask: u32 = (1u32 << width) - 1u32
+        let val: u32 = (0xA5A5_5A5Au32 ^ (width * 131u32)) & mask
+        bw.write_bits(mut buf, val, width)
+        width += 1u32
+    }
+    bw.flush(mut buf)
+
+    let br: BitReader = BitReader.new(buf.view_of())
+    width = 1u32
+    while width <= 24u32 {
+        let mask: u32 = (1u32 << width) - 1u32
+        let expected: u32 = (0xA5A5_5A5Au32 ^ (width * 131u32)) & mask
+        let got: u32 = br.read_bits(buf.view_of(), width)?
+        assert got == expected
+        width += 1u32
+    }
+    assert width == 25u32
+}
+
+test "lh5_max_window_distance_8192_and_256_symbol_alphabet" {
+    // Construct input with all 256 distinct byte values plus an exact 8192-byte distance match
+    let src: Vec<u8> = Vec.with_capacity_u8(9000u64)
+    let i: u64 = 0u64
+    while i < 8192u64 {
+        src.push(((i * 37u64 + 11u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    // Repeat exact prefix from 8192 bytes earlier (offset = 8191, ocode = 13)
+    i = 0u64
+    while i < 400u64 {
+        src.push(src[i])
+        i += 1u64
+    }
+    let packed: Vec<u8> = encode_lh5(src.view_of())
+    let back: Vec<u8> = decode_lh5(packed.view_of(), src.len())?
+    assert std.bytes.eq(back.view_of(), src.view_of())
+}
+
+test "unsupported_method_lh1_and_stored_size_mismatch_rejected" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let nm: Vec<u8> = std.bytes.of_str("old.bin")
+    b.push_byte((22u64 + nm.len()).to_u8())
+    b.push_byte(0u8)
+    b.push_str("-lh1-")
+    b.push_u32_le(4u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(0x5821_0000u32)
+    b.push_byte(0x20u8)
+    b.push_byte(0u8)
+    b.push_byte(nm.len().to_u8())
+    b.push_bytes(nm.view_of())
+    b.push_u16_le(0u16)
+    b.set(1u64, wrapping_sum_u8(b.view_range(2u64, b.len())))
+    b.push_u32_le(0x0102_0304u32)
+    b.push_byte(0u8)
+    let raw: Vec<u8> = b.into_vec()
+
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let .Some(e) = it.next(raw.view_of())? else { assert false; return }
+    assert e.method == .Lh1 && !e.method.is_decoder_supported()
+    let r: Result<Vec<u8>, LhaError> = try extract_entry(raw.view_of(), e)
+    assert r == .Err(.UnsupportedMethod)
+}
+
+test "writer_rejects_invalid_paths_and_escapes_non_ascii_on_read" {
+    let w: LhaWriter = LhaWriter.new(.Level2, .Lh0)
+    let empty: [u8; 0] = []
+    assert (try w.add_file("", empty)) == .Err(.InvalidWriterInput)
+    assert (try w.add_file("../..", empty)) == .Err(.InvalidWriterInput)
+    assert (try w.add_directory("/./")) == .Err(.InvalidWriterInput)
+
+    // Non-ASCII byte 0x91 in path extra header escapes as %91 (matching delharc)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x1Bu8)
+    b.push_byte(0u8)
+    b.push_str("-lh0-")
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0x5821_0000u32)
+    b.push_byte(0x20u8)
+    b.push_byte(0u8)
+    b.push_byte(5u8)
+    b.push_byte(0x62u8) // 'b'
+    b.push_byte(0x91u8) // non-ASCII -> %91
+    b.push_byte(0x61u8) // 'a'
+    b.push_byte(0x72u8) // 'r'
+    b.push_byte(0x01u8) // ctrl -> %01
+    b.push_u16_le(0u16)
+    b.set(1u64, wrapping_sum_u8(b.view_range(2u64, b.len())))
+    b.push_byte(0u8)
+    let raw: Vec<u8> = b.into_vec()
+    let it: LhaEntryIter = LhaEntryIter.new()
+    let .Some(e) = it.next(raw.view_of())? else { assert false; return }
+    assert e.parse_pathname(raw.view_of()) == "b%91ar%01"
+}
+
+test "pre_start_space_padding_history_in_lh5_decoder" {
+    // Craft a minimal valid -lh5- block with 1 command: match len=5 (sym=258), offset=0 (dist=1)
+    // when output written_len == 0 -> must emit 5 ASCII space bytes (0x20) from pre-start ringbuf!
+    let bw: BitWriter = BitWriter.new()
+    let stream: Vec<u8> = Vec.new()
+    bw.write_bits(mut stream, 1u32, 16u32) // block_size = 1 command
+    bw.write_bits(mut stream, 0u32, 5u32)  // PT single
+    bw.write_bits(mut stream, 0u32, 5u32)
+    bw.write_bits(mut stream, 0u32, 9u32)  // CT single
+    bw.write_bits(mut stream, 258u32, 9u32) // sym 258 = match len 5
+    bw.write_bits(mut stream, 0u32, 4u32)  // OT single
+    bw.write_bits(mut stream, 0u32, 4u32)  // offset 0 => dist 1
+    bw.flush(mut stream)
+
+    let out: Vec<u8> = decode_lh5(stream.view_of(), 5u64)?
+    assert std.bytes.to_str(out.view_of())? == "     "
+}
+

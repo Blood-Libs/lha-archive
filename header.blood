@@ -1,0 +1,1025 @@
+/// Zero-allocation LHA / LZH header parser (Levels 0, 1, 2, 3), Extended Header iterator,
+/// `LhaEntry` descriptor, `LhaEntryIter` (`@budget(max_heap_allocs: 0)`), and pathname /
+/// comment / Unix / Windows metadata decoders.
+namespace lha_archive
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Extended Header Descriptor & Iterator
+// ---------------------------------------------------------------------------
+
+/// A single LHA Level 1/2/3 extended header referencing bytes inside the archive slice.
+@derive(Copy, Eq, Show)
+pub struct ExtraHeader {
+    /// 1-byte extended header type identifier (`EXT_HEADER_*`).
+    pub id: u8
+    /// Byte offset inside the archive slice where the header body starts (after `id`).
+    pub data_start: u64
+    /// Byte length of the header body (excluding `id` and the trailing next-length field).
+    pub data_len: u64
+}
+
+/// Returns the borrowed body slice of `eh` from `archive`.
+@inline(always)
+pub fn ExtraHeader.data(eh: ExtraHeader, archive: [u8]) -> [u8] {
+    archive[eh.data_start..eh.data_start + eh.data_len]
+}
+
+/// Zero-allocation iterator over the extended headers attached to an `LhaEntry`.
+@derive(Copy, Eq, Show)
+pub struct ExtraHeaderIter {
+    pub pos: u64
+    pub end: u64
+    pub next_len: u64
+    pub is_level3: bool
+}
+
+/// Advances `it` to the next extended header, returning `.None` at the end of the chain.
+pub fn ExtraHeaderIter.next(mut it: ExtraHeaderIter, archive: [u8]) -> Option<ExtraHeader> {
+    if it.next_len == 0u64 {
+        return .None
+    }
+    let len_size: u64 = if it.is_level3 { 4u64 } else { 2u64 }
+    if it.next_len <= len_size || it.pos > it.end || it.next_len > it.end - it.pos {
+        it.next_len = 0u64
+        return .None
+    }
+    let hdr_start: u64 = it.pos
+    let hdr_end: u64 = hdr_start + it.next_len
+    let id: u8 = archive[hdr_start]
+    let body_start: u64 = hdr_start + 1u64
+    let body_end: u64 = hdr_end - len_size
+    let next_l: u64 = if it.is_level3 {
+        std.bytes.load_u32_le(archive, body_end).to_u64()
+    } else {
+        std.bytes.load_u16_le(archive, body_end).to_u64()
+    }
+    it.pos = hdr_end
+    it.next_len = next_l
+    .Some(ExtraHeader {
+        id,
+        data_start: body_start,
+        data_len: body_end - body_start,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation LHA Entry Descriptor
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed LHA/LZH archive entry descriptor (Header Levels 0, 1, 2, 3).
+///
+/// All variable-length fields (filename, extended area, extended headers, compressed payload)
+/// are referenced by validated byte offsets into the caller's archive `[u8]` slice.
+@derive(Copy, Eq, Show)
+pub struct LhaEntry {
+    /// Byte offset where this entry's header starts in the archive.
+    pub header_start: u64
+    /// Byte offset where this entry's compressed payload starts in the archive.
+    pub data_start: u64
+    /// Compressed payload size in bytes (already adjusted for Level 1 skip size and `0x42`).
+    pub compressed_size: u64
+    /// Uncompressed file size in bytes (updated by `0x42` on Level 2/3 when present).
+    pub original_size: u64
+    /// Raw last-modified timestamp (MS-DOS packed on Level 0/1, Unix seconds on Level 2/3).
+    pub last_modified: u32
+    /// Total byte length of Level 1/2/3 extra headers chain.
+    pub extra_len: u32
+    /// Size field of the first extra header (0 if none).
+    pub first_extra_len: u32
+    /// Uncompressed file CRC-16-IBM (`0xA001`) declared in the header.
+    pub file_crc: u16
+    /// Verified header CRC-16 from `EXT_HEADER_COMMON (0x00)` (0 if absent).
+    pub header_crc: u16
+    /// MS-DOS attributes (updated by `EXT_HEADER_MSDOS_ATTRS (0x40)` / `0x7F`).
+    pub msdos_attrs: u16
+    /// Length of base header filename in bytes (0 on Level 2/3).
+    pub filename_len: u8
+    /// Length of Level 0/1 extended area in bytes (0 on Level 2/3).
+    pub ext_area_len: u8
+    /// Header level (`0`, `1`, `2`, or `3`).
+    pub level: u8
+    /// Parsed compression method enum.
+    pub method: CompressionMethod
+    /// Raw OS identifier byte from header (Level 1/2/3; `0` on Level 0).
+    pub os_type_raw: u8
+    /// `true` if `EXT_HEADER_COMMON (0x00)` was present and its CRC-16 was verified.
+    pub has_header_crc: bool
+    /// Exact 5-byte compression method identifier from the header.
+    pub method_raw: [u8; 5]
+}
+
+/// Returns the end offset of this entry's compressed payload (`data_start + compressed_size`).
+@inline(always)
+pub fn LhaEntry.data_end(e: LhaEntry) -> u64 {
+    e.data_start + e.compressed_size
+}
+
+/// Returns the borrowed slice of compressed payload bytes from `archive`.
+@inline(always)
+pub fn LhaEntry.payload(e: LhaEntry, archive: [u8]) -> [u8] {
+    archive[e.data_start..e.data_start + e.compressed_size]
+}
+
+/// Returns the raw base-header filename slice (Level 0/1; empty on Level 2/3).
+@inline(always)
+pub fn LhaEntry.raw_filename(e: LhaEntry, archive: [u8]) -> [u8] {
+    if e.filename_len == 0u8 {
+        return archive[0u64..0u64]
+    }
+    let start: u64 = e.header_start + 22u64
+    archive[start..start + e.filename_len.to_u64()]
+}
+
+/// Returns the raw Level 0/1 extended area slice (empty on Level 2/3).
+@inline(always)
+pub fn LhaEntry.extended_area(e: LhaEntry, archive: [u8]) -> [u8] {
+    if e.ext_area_len == 0u8 {
+        return archive[0u64..0u64]
+    }
+    let off: u64 = if e.level == 0u8 { 24u64 } else { 25u64 } + e.filename_len.to_u64()
+    let start: u64 = e.header_start + off
+    archive[start..start + e.ext_area_len.to_u64()]
+}
+
+/// Returns a zero-allocation iterator over the entry's Level 1/2/3 extended headers.
+@inline(always)
+pub fn LhaEntry.extra_headers(e: LhaEntry) -> ExtraHeaderIter {
+    let off: u64 = if e.level == 1u8 {
+        27u64 + e.filename_len.to_u64() + e.ext_area_len.to_u64()
+    } else if e.level == 2u8 {
+        26u64
+    } else if e.level == 3u8 {
+        32u64
+    } else {
+        0u64
+    }
+    let start: u64 = e.header_start + off
+    ExtraHeaderIter {
+        pos: start,
+        end: start + e.extra_len.to_u64(),
+        next_len: e.first_extra_len.to_u64(),
+        is_level3: e.level == 3u8,
+    }
+}
+
+/// Returns the resolved `OsType`, including Level 0 extended-area detection for Unix/OS-9/OSK.
+pub fn LhaEntry.os_type(e: LhaEntry, archive: [u8]) -> OsType {
+    if e.level > 0u8 {
+        return OsType.from_byte(e.os_type_raw)
+    }
+    let ext: [u8] = e.extended_area(archive)
+    let is_pm: bool = e.method_raw[0u64] == 0x2Du8
+        && e.method_raw[1u64] == 0x70u8
+        && e.method_raw[2u64] == 0x6Du8
+    if ext.len() > 0u64 && !is_pm {
+        let os: OsType = OsType.from_byte(ext[0u64])
+        match os {
+            .Unix | .Os9 | .Osk => return os,
+            _ => return .Generic,
+        }
+    }
+    .Generic
+}
+
+/// Returns `true` if the entry represents a directory or symlink metadata entry.
+///
+/// Matches upstream `delharc`: `-lhd-` is always a directory, and `-lh0-` with
+/// `original_size == 0` is treated as a directory when either a path extra header is
+/// present without a filename extra header, or the Level 0/1 filename ends in `/` or `\`.
+pub fn LhaEntry.is_directory(e: LhaEntry, archive: [u8]) -> bool {
+    if e.method == .Lhd {
+        return true
+    }
+    if e.method == .Lh0 && e.original_size == 0u64 {
+        let has_dir: bool = false
+        let it: ExtraHeaderIter = e.extra_headers()
+        loop {
+            let .Some(eh) = it.next(archive) else { break }
+            if eh.id == EXT_HEADER_FILENAME && eh.data_len > 0u64 {
+                return false
+            }
+            if eh.id == EXT_HEADER_PATH && eh.data_len > 0u64 {
+                has_dir = true
+            }
+        }
+        let raw_fn: [u8] = e.raw_filename(archive)
+        if raw_fn.len() > 0u64 {
+            let last: u8 = raw_fn[raw_fn.len() - 1u64]
+            return last == 0x2Fu8 || last == 0x5Cu8
+        }
+        return has_dir
+    }
+    false
+}
+
+/// Returns the MS-DOS packed date/time decoded from `last_modified` (meaningful on Level 0/1).
+pub fn LhaEntry.msdos_datetime(e: LhaEntry) -> DosDateTime {
+    decode_msdos_datetime(e.last_modified)
+}
+
+/// Returns Windows FILETIME timestamps from `EXT_HEADER_WINDOWS_TIME (0x41)` if present.
+pub fn LhaEntry.windows_filetimes(e: LhaEntry, archive: [u8]) -> Option<WindowsFiletimes> {
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_WINDOWS_TIME && eh.data_len == 24u64 {
+            let d: [u8] = eh.data(archive)
+            return .Some(WindowsFiletimes {
+                ctime: std.bytes.load_u64_le(d, 0u64),
+                mtime: std.bytes.load_u64_le(d, 8u64),
+                atime: std.bytes.load_u64_le(d, 16u64),
+            })
+        }
+    }
+    .None
+}
+
+/// Returns the Unix modification timestamp (seconds since 1970-01-01 UTC) if available from
+/// `EXT_HEADER_UNIX_TIME (0x54)`, `EXT_HEADER_WINDOWS_TIME (0x41)`, Level 0 Unix extended
+/// area, or Level 2/3 `last_modified`.
+pub fn LhaEntry.unix_mtime(e: LhaEntry, archive: [u8]) -> Option<i64> {
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_UNIX_TIME && eh.data_len >= 4u64 {
+            let ts: u32 = std.bytes.load_u32_le(eh.data(archive), 0u64)
+            return .Some(ts.to_u64().to_i64())
+        }
+        if eh.id == EXT_HEADER_WINDOWS_TIME && eh.data_len == 24u64 {
+            let mtime: u64 = std.bytes.load_u64_le(eh.data(archive), 8u64)
+            return filetime_to_unix_secs(mtime)
+        }
+    }
+    if e.level == 0u8 {
+        let os: OsType = e.os_type(archive)
+        if os == .Unix || os == .Osk {
+            let ext: [u8] = e.extended_area(archive)
+            if ext.len() >= 12u64 && ext[1u64] == 0u8 {
+                let ts: u32 = std.bytes.load_u32_le(ext, 2u64)
+                return .Some(ts.to_u64().to_i64())
+            }
+        }
+        return .None
+    }
+    if e.level >= 2u8 {
+        return .Some(e.last_modified.to_u64().to_i64())
+    }
+    .None
+}
+
+/// Returns the Unix POSIX permission bits from `EXT_HEADER_UNIX_PERM (0x50)` or Level 0
+/// Unix extended area if present.
+pub fn LhaEntry.unix_permissions(e: LhaEntry, archive: [u8]) -> Option<u16> {
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_UNIX_PERM && eh.data_len >= 2u64 {
+            return .Some(std.bytes.load_u16_le(eh.data(archive), 0u64))
+        }
+    }
+    if e.level == 0u8 {
+        let os: OsType = e.os_type(archive)
+        let ext: [u8] = e.extended_area(archive)
+        if (os == .Unix || os == .Osk)
+            && (ext.len() == 12u64 || ext.len() == 16u64)
+            && ext[1u64] == 0u8
+        {
+            let offs: u64 = ext.len() - 6u64
+            return .Some(std.bytes.load_u16_le(ext, offs))
+        }
+    }
+    .None
+}
+
+/// Returns `(uid, gid)` from `EXT_HEADER_UNIX_UIDGID (0x51)` (stored on wire as `gid`, `uid`)
+/// or Level 0 Unix extended area (stored as `uid`, `gid`).
+pub fn LhaEntry.unix_uid_gid(e: LhaEntry, archive: [u8]) -> Option<(u16, u16)> {
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_UNIX_UIDGID && eh.data_len >= 4u64 {
+            let d: [u8] = eh.data(archive)
+            let gid: u16 = std.bytes.load_u16_le(d, 0u64)
+            let uid: u16 = std.bytes.load_u16_le(d, 2u64)
+            return .Some((uid, gid))
+        }
+    }
+    if e.level == 0u8 {
+        let os: OsType = e.os_type(archive)
+        let ext: [u8] = e.extended_area(archive)
+        if ext.len() >= 12u64 && (os == .Unix || os == .Osk) {
+            let n: u64 = ext.len()
+            let uid: u16 = std.bytes.load_u16_le(ext, n - 4u64)
+            let gid: u16 = std.bytes.load_u16_le(ext, n - 2u64)
+            return .Some((uid, gid))
+        }
+    }
+    .None
+}
+
+/// Returns the raw Unix group name slice from `EXT_HEADER_UNIX_GROUP (0x52)` if present.
+pub fn LhaEntry.unix_group_name(e: LhaEntry, archive: [u8]) -> Option<[u8]> {
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_UNIX_GROUP {
+            return .Some(eh.data(archive))
+        }
+    }
+    .None
+}
+
+/// Returns the raw Unix owner/user name slice from `EXT_HEADER_UNIX_OWNER (0x53)` if present.
+pub fn LhaEntry.unix_user_name(e: LhaEntry, archive: [u8]) -> Option<[u8]> {
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_UNIX_OWNER {
+            return .Some(eh.data(archive))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pathname & Comment Formatting (100% parity with delharc::parse_pathname_to_str)
+// ---------------------------------------------------------------------------
+
+priv const HEX_LOWER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+]
+
+@inline(always)
+priv fn is_path_sep(b: u8) -> bool {
+    b == 0x2Fu8 || b == 0x5Cu8
+}
+
+@inline(always)
+priv fn emit_out_byte(mut out: [u8], mut wpos: u64, b: u8) fails { LhaError } {
+    if wpos >= out.len() {
+        fail .BufferTooSmall { needed: wpos + 1u64, provided: out.len() }
+    }
+    out[wpos] = b
+    wpos += 1u64
+}
+
+priv fn emit_escaped_nilterm(
+    src: [u8],
+    nilterm: bool,
+    ignore_sep: bool,
+    mut out: [u8],
+    mut wpos: u64,
+) fails { LhaError } {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        let b: u8 = src[i]
+        if nilterm && b == 0u8 {
+            break
+        }
+        if b < 0x20u8 || b >= 0x7Fu8 {
+            emit_out_byte(mut out, mut wpos, 0x25u8)? // '%'
+            emit_out_byte(mut out, mut wpos, HEX_LOWER[(b >> 4u8).to_u64()])?
+            emit_out_byte(mut out, mut wpos, HEX_LOWER[(b & 0x0Fu8).to_u64()])?
+        } else if !ignore_sep && is_path_sep(b) {
+            emit_out_byte(mut out, mut wpos, 0x5Fu8)? // '_'
+        } else {
+            emit_out_byte(mut out, mut wpos, b)?
+        }
+        i += 1u64
+    }
+}
+
+priv fn is_dot_or_dotdot(seg: [u8]) -> bool {
+    if seg.len() == 1u64 && seg[0u64] == 0x2Eu8 {
+        return true
+    }
+    if seg.len() == 2u64 && seg[0u64] == 0x2Eu8 && seg[1u64] == 0x2Eu8 {
+        return true
+    }
+    false
+}
+
+priv fn append_path_segments_into(
+    data: [u8],
+    mut out: [u8],
+    mut wpos: u64,
+) fails { LhaError } {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Skip separators (0xFF, '/', '\')
+        while i < n && (data[i] == 0xFFu8 || is_path_sep(data[i])) {
+            i += 1u64
+        }
+        let seg_start: u64 = i
+        while i < n && data[i] != 0xFFu8 && !is_path_sep(data[i]) {
+            i += 1u64
+        }
+        if i > seg_start {
+            let seg: [u8] = data[seg_start..i]
+            if !is_dot_or_dotdot(seg) {
+                if wpos > 0u64 {
+                    emit_out_byte(mut out, mut wpos, 0x2Fu8)?
+                }
+                emit_escaped_nilterm(seg, false, false, mut out, mut wpos)?
+            }
+        }
+    }
+}
+
+priv fn find_nil(data: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        if data[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Zero-allocation normalized pathname formatter matching `delharc::LhaHeader::parse_pathname_to_str()`.
+///
+/// Writes UTF-8 (pure ASCII with `%xx` escaping for control/non-ASCII bytes, `/` separators,
+/// stripped `.`/`..` components, and trailing `/` for directory-only entries) into `out` and
+/// returns the exact byte length written.
+pub fn LhaEntry.parse_pathname_into(
+    e: LhaEntry,
+    archive: [u8],
+    mut out: [u8],
+) -> u64 fails { LhaError } {
+    let wpos: u64 = 0u64
+    let os: OsType = e.os_type(archive)
+    let has_extra_fn: bool = false
+    let extra_fn_start: u64 = 0u64
+    let extra_fn_len: u64 = 0u64
+
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_FILENAME {
+            has_extra_fn = true
+            extra_fn_start = eh.data_start
+            extra_fn_len = eh.data_len
+        } else if eh.id == EXT_HEADER_PATH {
+            append_path_segments_into(eh.data(archive), mut out, mut wpos)?
+        }
+    }
+
+    let extra_fn_slice: [u8] = if has_extra_fn {
+        let raw: [u8] = archive[extra_fn_start..extra_fn_start + extra_fn_len]
+        if os == .Amiga {
+            let cut: u64 = find_nil(raw)
+            raw[0u64..cut]
+        } else {
+            raw
+        }
+    } else {
+        archive[0u64..0u64]
+    }
+
+    if extra_fn_slice.len() == 0u64 {
+        let base_fn: [u8] = e.raw_filename(archive)
+        if base_fn.len() == 0u64 {
+            if wpos > 0u64 {
+                emit_out_byte(mut out, mut wpos, 0x2Fu8)?
+            }
+            return wpos
+        }
+        let fn_data: [u8] = if os == .Amiga || (e.level == 0u8 && os == .Generic) {
+            let cut: u64 = find_nil(base_fn)
+            base_fn[0u64..cut]
+        } else {
+            base_fn
+        }
+        append_path_segments_into(fn_data, mut out, mut wpos)?
+        if wpos > 0u64 && fn_data.len() > 0u64 && is_path_sep(fn_data[fn_data.len() - 1u64]) {
+            emit_out_byte(mut out, mut wpos, 0x2Fu8)?
+        }
+        return wpos
+    }
+
+    if !is_dot_or_dotdot(extra_fn_slice) {
+        if wpos > 0u64 {
+            emit_out_byte(mut out, mut wpos, 0x2Fu8)?
+        }
+        emit_escaped_nilterm(extra_fn_slice, os == .Amiga, false, mut out, mut wpos)?
+    }
+    wpos
+}
+
+priv fn push_escaped_bytes(src: [u8], nilterm: bool, ignore_sep: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        let b: u8 = src[i]
+        if nilterm && b == 0u8 {
+            break
+        }
+        if b < 0x20u8 || b >= 0x7Fu8 {
+            out.push_byte(0x25u8)
+            out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()])
+        } else if !ignore_sep && is_path_sep(b) {
+            out.push_byte(0x5Fu8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn append_path_segments_bytes(data: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (data[i] == 0xFFu8 || is_path_sep(data[i])) {
+            i += 1u64
+        }
+        let seg_start: u64 = i
+        while i < n && data[i] != 0xFFu8 && !is_path_sep(data[i]) {
+            i += 1u64
+        }
+        if i > seg_start {
+            let seg: [u8] = data[seg_start..i]
+            if !is_dot_or_dotdot(seg) {
+                if out.len() > 0u64 {
+                    out.push_byte(0x2Fu8)
+                }
+                push_escaped_bytes(seg, false, false, mut out)
+            }
+        }
+    }
+}
+
+/// Allocates and returns the normalized `/`-separated pathname string matching
+/// `delharc::LhaHeader::parse_pathname_to_str()`.
+pub fn LhaEntry.parse_pathname(e: LhaEntry, archive: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        e.filename_len.to_u64() + e.extra_len.to_u64() + 16u64,
+    )
+    let os: OsType = e.os_type(archive)
+    let has_extra_fn: bool = false
+    let extra_fn_start: u64 = 0u64
+    let extra_fn_len: u64 = 0u64
+
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_FILENAME {
+            has_extra_fn = true
+            extra_fn_start = eh.data_start
+            extra_fn_len = eh.data_len
+        } else if eh.id == EXT_HEADER_PATH {
+            append_path_segments_bytes(eh.data(archive), mut out)
+        }
+    }
+
+    let extra_fn_slice: [u8] = if has_extra_fn {
+        let raw: [u8] = archive[extra_fn_start..extra_fn_start + extra_fn_len]
+        if os == .Amiga {
+            let cut: u64 = find_nil(raw)
+            raw[0u64..cut]
+        } else {
+            raw
+        }
+    } else {
+        archive[0u64..0u64]
+    }
+
+    if extra_fn_slice.len() == 0u64 {
+        let base_fn: [u8] = e.raw_filename(archive)
+        if base_fn.len() == 0u64 {
+            if out.len() > 0u64 {
+                out.push_byte(0x2Fu8)
+            }
+            return out.to_str() ?? ""
+        }
+        let fn_data: [u8] = if os == .Amiga || (e.level == 0u8 && os == .Generic) {
+            let cut: u64 = find_nil(base_fn)
+            base_fn[0u64..cut]
+        } else {
+            base_fn
+        }
+        append_path_segments_bytes(fn_data, mut out)
+        if out.len() > 0u64 && fn_data.len() > 0u64 && is_path_sep(fn_data[fn_data.len() - 1u64]) {
+            out.push_byte(0x2Fu8)
+        }
+        return out.to_str() ?? ""
+    }
+
+    if !is_dot_or_dotdot(extra_fn_slice) {
+        if out.len() > 0u64 {
+            out.push_byte(0x2Fu8)
+        }
+        push_escaped_bytes(extra_fn_slice, os == .Amiga, false, mut out)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses and returns the entry comment (`EXT_HEADER_COMMENT`, `EXT_HEADER_METADATA`,
+/// PMarc extended area, or Amiga/Level-0 post-NUL filename comment) if present and non-empty.
+pub fn LhaEntry.parse_comment(e: LhaEntry, archive: [u8]) -> Option<str> {
+    let raw_fn_start: u64 = if e.filename_len > 0u8 { e.header_start + 22u64 } else { 0u64 }
+    let raw_fn_len: u64 = e.filename_len.to_u64()
+    let it: ExtraHeaderIter = e.extra_headers()
+    loop {
+        let .Some(eh) = it.next(archive) else { break }
+        if eh.id == EXT_HEADER_FILENAME {
+            raw_fn_start = eh.data_start
+            raw_fn_len = eh.data_len
+        } else if eh.id == EXT_HEADER_COMMENT || eh.id == EXT_HEADER_METADATA {
+            if eh.data_len > 0u64 {
+                let s: str = format_escaped_str(eh.data(archive), false, true)
+                if !s.is_empty() {
+                    return .Some(s)
+                }
+            }
+        }
+    }
+    let is_pm: bool = e.method_raw[0u64] == 0x2Du8
+        && e.method_raw[1u64] == 0x70u8
+        && e.method_raw[2u64] == 0x6Du8
+    let ext_area: [u8] = e.extended_area(archive)
+    if is_pm && ext_area.len() > 0u64 {
+        let s: str = format_escaped_str(ext_area, false, true)
+        if !s.is_empty() {
+            return .Some(s)
+        }
+        return .None
+    }
+    let os: OsType = e.os_type(archive)
+    if os == .Amiga || (e.level == 0u8 && os == .Generic) {
+        let raw_fn: [u8] = archive[raw_fn_start..raw_fn_start + raw_fn_len]
+        let nil_at: u64 = find_nil(raw_fn)
+        if nil_at < raw_fn.len() {
+            let tail: [u8] = raw_fn[nil_at + 1u64..raw_fn.len()]
+            return .Some(format_escaped_str(tail, false, true))
+        }
+    }
+    .None
+}
+
+priv fn format_escaped_str(src: [u8], nilterm: bool, ignore_sep: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len() + 8u64)
+    push_escaped_bytes(src, nilterm, ignore_sep, mut out)
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Header Parsing (Levels 0, 1, 2, 3) — 100% Zero-Allocation
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn wrapping_sum_u8(data: [u8]) -> u8 {
+    let s: u8 = 0u8
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        s = s + data[i]
+        i += 1u64
+    }
+    s
+}
+
+/// Parses a single LHA header starting at `pos` inside `data` with zero heap allocations.
+///
+/// Returns `.None` if `pos >= data.len()` or `data[pos] == 0x00` (end-of-archive marker).
+/// Validates header checksums (wrapping sum on Level 0/1, Common `0x00` CRC-16 on Level 1/2/3),
+/// header size fields, skip size, 64-bit `0x42` sizes, and payload bounds against `data.len()`.
+pub fn parse_header_at(
+    data: [u8],
+    pos: u64,
+    limits: LhaLimits,
+) -> Option<LhaEntry> fails { LhaError } {
+    let dlen: u64 = data.len()
+    if pos >= dlen {
+        return .None
+    }
+    let b0: u8 = data[pos]
+    if b0 == 0u8 {
+        return .None
+    }
+    // Need at least 2 prefix bytes + 19 base header bytes = 21 bytes
+    check_bounds(dlen, pos, 21u64)?
+    let b1: u8 = data[pos + 1u64]
+    let level: u8 = data[pos + 20u64]
+    if level > 3u8 {
+        fail .UnknownHeaderLevel { level }
+    }
+
+    let method_raw: [u8; 5] = [
+        data[pos + 2u64],
+        data[pos + 3u64],
+        data[pos + 4u64],
+        data[pos + 5u64],
+        data[pos + 6u64],
+    ]
+    let method: CompressionMethod = CompressionMethod.from_bytes(method_raw)
+    let compressed_size: u64 = std.bytes.load_u32_le(data, pos + 7u64).to_u64()
+    let original_size: u64 = std.bytes.load_u32_le(data, pos + 11u64).to_u64()
+    let last_modified: u32 = std.bytes.load_u32_le(data, pos + 15u64)
+    let msdos_attrs: u16 = data[pos + 19u64].to_u16()
+
+    let cur: u64 = pos + 21u64
+
+    // Filename field (Level 0 and Level 1 only)
+    let filename_len: u8 = 0u8
+    if level < 2u8 {
+        check_bounds(dlen, cur, 1u64)?
+        let fn_len: u64 = data[cur].to_u64()
+        cur += 1u64
+        // parser.len is 22; header_len (b0) must be >= 22 + fn_len
+        if b0.to_u64() < (cur - pos) + fn_len {
+            fail .HeaderSizeMismatch
+        }
+        check_bounds(dlen, cur, fn_len)?
+        filename_len = fn_len.to_u8()
+        cur += fn_len
+    }
+
+    // File CRC-16 (2 bytes)
+    check_bounds(dlen, cur, 2u64)?
+    let file_crc: u16 = std.bytes.load_u16_le(data, cur)
+    cur += 2u64
+
+    // OS-TYPE (Level 1, 2, 3 only)
+    let os_type_raw: u8 = 0u8
+    if level > 0u8 {
+        check_bounds(dlen, cur, 1u64)?
+        os_type_raw = data[cur]
+        cur += 1u64
+    }
+
+    // Extended area (Level 0 and Level 1 only)
+    let ext_area_len: u8 = 0u8
+    if level < 2u8 {
+        let min_len: u64 = if level == 0u8 { (cur - pos) - 2u64 } else { cur - pos }
+        if b0.to_u64() < min_len {
+            fail .HeaderSizeMismatch
+        }
+        let ext_len: u64 = b0.to_u64() - min_len
+        if ext_len > 0u64 {
+            check_bounds(dlen, cur, ext_len)?
+            ext_area_len = ext_len.to_u8()
+            cur += ext_len
+        }
+    }
+
+    // First extended header length & long header length (Level 1, 2, 3)
+    let long_header_len: u64 = 0u64
+    let first_extra_len: u64 = 0u64
+    if level == 1u8 {
+        check_bounds(dlen, cur, 2u64)?
+        first_extra_len = std.bytes.load_u16_le(data, cur).to_u64()
+        cur += 2u64
+    } else if level == 2u8 {
+        long_header_len = (b0.to_u64()) | (b1.to_u64() << 8u64)
+        check_bounds(dlen, cur, 2u64)?
+        first_extra_len = std.bytes.load_u16_le(data, cur).to_u64()
+        cur += 2u64
+    } else if level == 3u8 {
+        check_bounds(dlen, cur, 8u64)?
+        long_header_len = std.bytes.load_u32_le(data, cur).to_u64()
+        first_extra_len = std.bytes.load_u32_le(data, cur + 4u64).to_u64()
+        cur += 8u64
+        if b0 != 4u8 || b1 != 0u8 {
+            fail .BadLevel3Signature
+        }
+    }
+
+    // Base header validation (wrapping sum on Level 0/1; long_header_len lower bound on Level 2/3)
+    let base_parsed: u64 = cur - pos
+    if base_parsed > limits.max_header_bytes {
+        fail .LimitExceeded { limit: limits.max_header_bytes, actual: base_parsed }
+    }
+    if level < 2u8 {
+        let actual_sum: u8 = wrapping_sum_u8(data[pos + 2u64..cur])
+        if actual_sum != b1 {
+            fail .HeaderChecksumMismatch { expected: b1, actual: actual_sum }
+        }
+    } else {
+        if long_header_len > limits.max_header_bytes {
+            fail .LimitExceeded { limit: limits.max_header_bytes, actual: long_header_len }
+        }
+        let sub_len: u64 = if long_header_len >= first_extra_len {
+            long_header_len - first_extra_len
+        } else {
+            0u64
+        }
+        if sub_len < base_parsed {
+            fail .LongHeaderSizeMismatch
+        }
+    }
+
+    // Running Header CRC-16 from pos..cur (includes bytes 0..base_parsed)
+    let hdr_crc: u16 = crc16(data[pos..cur])
+    let has_header_crc: bool = false
+    let expected_header_crc: u16 = 0u16
+
+    // Parse chained extended headers zero-alloc
+    let extra_total: u64 = 0u64
+    let extra_count: u64 = 0u64
+    let eh_len: u64 = first_extra_len
+    let len_field_size: u64 = if level == 3u8 { 4u64 } else { 2u64 }
+
+    while eh_len != 0u64 {
+        extra_count += 1u64
+        if extra_count > limits.max_extra_headers {
+            fail .LimitExceeded { limit: limits.max_extra_headers, actual: extra_count }
+        }
+        let parsed_now: u64 = cur - pos
+        let total_with_eh: u64 = checked_add_u64(parsed_now, eh_len)?
+        if total_with_eh > limits.max_header_bytes {
+            fail .LimitExceeded { limit: limits.max_header_bytes, actual: total_with_eh }
+        }
+        if long_header_len != 0u64 {
+            let rem_long: u64 = if long_header_len >= eh_len {
+                long_header_len - eh_len
+            } else {
+                0u64
+            }
+            if rem_long + 2u64 < parsed_now {
+                fail .LongHeaderSizeMismatch
+            }
+        } else {
+            // Level 1: extra headers are accounted inside skip_size (initial compressed_size)
+            let new_extra: u64 = checked_add_u64(extra_total, eh_len)?
+            if compressed_size < new_extra {
+                fail .SkipSizeMismatch
+            }
+        }
+
+        check_bounds(dlen, cur, eh_len)?
+        if eh_len <= len_field_size {
+            fail .InvalidExtendedHeader
+        }
+        let body_start: u64 = cur + 1u64
+        let body_end: u64 = cur + eh_len - len_field_size
+        let body_len: u64 = body_end - body_start
+        let eh_id: u8 = data[cur]
+        let next_eh_len: u64 = if level == 3u8 {
+            std.bytes.load_u32_le(data, body_end).to_u64()
+        } else {
+            std.bytes.load_u16_le(data, body_end).to_u64()
+        }
+
+        if eh_id == EXT_HEADER_COMMON {
+            if has_header_crc {
+                fail .DuplicateCommonHeader
+            }
+            if body_len >= 2u64 {
+                expected_header_crc = std.bytes.load_u16_le(data, body_start)
+                has_header_crc = true
+                // Hash type byte, then 2 zero bytes in place of stored CRC, then remainder of eh
+                hdr_crc = crc16_update_byte(hdr_crc, eh_id)
+                hdr_crc = crc16_update_byte(hdr_crc, 0u8)
+                hdr_crc = crc16_update_byte(hdr_crc, 0u8)
+                hdr_crc = crc16_update(hdr_crc, data[body_start + 2u64..cur + eh_len])
+            } else {
+                hdr_crc = crc16_update(hdr_crc, data[cur..cur + eh_len])
+            }
+        } else {
+            if (eh_id == EXT_HEADER_MSDOS_ATTRS || eh_id == EXT_HEADER_EXT_ATTRS)
+                && body_len >= 2u64
+            {
+                msdos_attrs = std.bytes.load_u16_le(data, body_start)
+            } else if eh_id == EXT_HEADER_FILE_SIZES && level >= 2u8 && body_len >= 16u64 {
+                compressed_size = std.bytes.load_u64_le(data, body_start)
+                original_size = std.bytes.load_u64_le(data, body_start + 8u64)
+            }
+            hdr_crc = crc16_update(hdr_crc, data[cur..cur + eh_len])
+        }
+
+        cur += eh_len
+        extra_total += eh_len
+        eh_len = next_eh_len
+    }
+
+    // Validate Level 2/3 total header length (including Level 2 1-byte pad & OSK -2 quirk)
+    if long_header_len != 0u64 {
+        let parsed_total: u64 = cur - pos
+        if long_header_len != parsed_total {
+            if level == 2u8 && long_header_len == parsed_total + 1u64 {
+                check_bounds(dlen, cur, 1u64)?
+                hdr_crc = crc16_update_byte(hdr_crc, data[cur])
+                cur += 1u64
+            } else if !(level == 2u8 && long_header_len + 2u64 == parsed_total) {
+                fail .LongHeaderSizeMismatch
+            }
+        }
+    }
+
+    // Verify Common Header CRC-16 if present
+    if has_header_crc && expected_header_crc != hdr_crc {
+        fail .HeaderCrcMismatch { expected: expected_header_crc, actual: hdr_crc }
+    }
+
+    // Adjust Level 1 compressed_size by subtracting extended headers length
+    if level == 1u8 {
+        if compressed_size < extra_total {
+            fail .SkipSizeMismatch
+        }
+        compressed_size = compressed_size - extra_total
+    }
+
+    // Validate compressed payload fits inside archive buffer
+    let data_start: u64 = cur
+    let data_end: u64 = checked_add_u64(data_start, compressed_size)?
+    if data_end > dlen {
+        fail .Truncated { needed: compressed_size, available: dlen - data_start }
+    }
+
+    .Some(LhaEntry {
+        header_start: pos,
+        data_start,
+        compressed_size,
+        original_size,
+        last_modified,
+        extra_len: extra_total.to_u32(),
+        first_extra_len: first_extra_len.to_u32(),
+        file_crc,
+        header_crc: expected_header_crc,
+        msdos_attrs,
+        filename_len,
+        ext_area_len,
+        level,
+        method,
+        os_type_raw,
+        has_header_crc,
+        method_raw,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Archive Entry Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator walking all entries in an LHA/LZH archive slice.
+///
+/// Proven at `@budget(max_heap_allocs: 0)` across Header Levels 0, 1, 2, and 3.
+@derive(Copy, Eq, Show)
+pub struct LhaEntryIter {
+    pub pos: u64
+    pub count: u64
+    pub limits: LhaLimits
+    pub done: bool
+}
+
+/// Creates a new `LhaEntryIter` starting at offset `0` with `LhaLimits.default()`.
+pub fn LhaEntryIter.new() -> LhaEntryIter {
+    LhaEntryIter {
+        pos: 0u64,
+        count: 0u64,
+        limits: LhaLimits.default(),
+        done: false,
+    }
+}
+
+/// Creates a new `LhaEntryIter` starting at offset `0` with custom `limits`.
+pub fn LhaEntryIter.with_limits(limits: LhaLimits) -> LhaEntryIter {
+    LhaEntryIter {
+        pos: 0u64,
+        count: 0u64,
+        limits,
+        done: false,
+    }
+}
+
+/// Creates a new `LhaEntryIter` starting at byte offset `start_offset` (e.g. SFX archives).
+pub fn LhaEntryIter.at_offset(start_offset: u64, limits: LhaLimits) -> LhaEntryIter {
+    LhaEntryIter {
+        pos: start_offset,
+        count: 0u64,
+        limits,
+        done: false,
+    }
+}
+
+/// Advances `it` to the next entry in `archive`, returning `.None` at the `0x00` terminator or EOF.
+pub fn LhaEntryIter.next(
+    mut it: LhaEntryIter,
+    archive: [u8],
+) -> Option<LhaEntry> fails { LhaError } {
+    if it.done {
+        return .None
+    }
+    let parsed: Option<LhaEntry> = parse_header_at(archive, it.pos, it.limits)?
+    match parsed {
+        .None => {
+            it.done = true
+            .None
+        }
+        .Some(entry) => {
+            it.count += 1u64
+            if it.count > it.limits.max_entries {
+                fail .LimitExceeded { limit: it.limits.max_entries, actual: it.count }
+            }
+            it.pos = entry.data_end()
+            .Some(entry)
+        }
+    }
+}
