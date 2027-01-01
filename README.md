@@ -1,8 +1,18 @@
 # `lha_archive` — Pure Blood LHA / LZH Archive Codec & `-lh4-`..`-lh7-` Engine
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/lha-archive@v0.1.0 --name lha_archive` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/lha-archive/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/lha-archive/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/lha-archive@v0.1.0 --name lha_archive`
+> **Docs & Benchmarks:** [blood-libs.github.io/lha-archive/](https://blood-libs.github.io/lha-archive/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 1.246 ms | 2.899 ms | **Blood 2.33× faster** |
+| WASM32 `Oz` gz | 12.5 KiB | 15.8 KiB | -21% |
+| Native ELF / RSS | 184.7 KiB / 1900 KiB | 326.8 KiB / 2436 KiB | -43% ELF |
+| LLVM Tests | 32/32 passed (1.27s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-dependency LHA / LZH (`.lzh`, `.lha`) archive container codec, pure-Blood `-lh0-`/`-lz4-`/`-pm0-`/`-lhd-`/`-lh4-`/`-lh5-`/`-lh6-`/`-lh7-` decompressor, pure-Blood `-lh5-` LZSS + canonical Huffman compressor, zero-allocation `LhaEntryIter`, and canonical `.lzh` archive writer in pure **Blood `v0.0.26`**, inspired by `royaltm/rust-delharc` (`delharc 0.8.1`).
 
